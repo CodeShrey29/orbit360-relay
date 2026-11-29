@@ -1,0 +1,23 @@
+# Render Blueprint: New + > Blueprint > pick this repo. (Disk requires a paid instance type.)
+services:
+  - type: web
+    name: orbit360-relay
+    runtime: docker
+    plan: starter            # needed for the persistent disk; "free" works too if you delete the disk block
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: STITCHER_TOKEN
+        generateValue: true  # Render creates a long random secret – copy it into the Stitcher app
+      - key: SENDER_KEY
+        sync: false          # optional: type a key to stop strangers using your stitcher (or leave blank for public use)
+      - key: DATA_DIR
+        value: /data
+      - key: MAX_QUEUE
+        value: "50"
+      - key: RATE_PER_MIN
+        value: "30"
+    disk:
+      name: orbit360-data
+      mountPath: /data
+      sizeGB: 5

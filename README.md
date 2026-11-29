@@ -1,0 +1,32 @@
+# Orbit360 Relay v2
+
+    Client app / browser --HTTPS--> RELAY (Render) <--HTTPS long-poll-- your Stitcher phone (24/7)
+
+Your Stitcher phone never needs an open port; it connects outbound to the relay. Anyone in the world can send.
+
+## Deploy on Render
+1. Push this folder to a GitHub repo.
+2. Render > New > Blueprint > select the repo (uses `render.yaml`). Or New > Web Service > Docker.
+3. After deploy, open the service > Environment and copy `STITCHER_TOKEN` (auto-generated).
+4. Optional: set `SENDER_KEY` to restrict who can send. Leave unset for a public service.
+5. Your URL looks like `https://orbit360-relay.onrender.com`. Test: open it in a browser.
+
+Render notes: a persistent disk needs a paid instance. On the free plan remove the `disk` block and set `DATA_DIR=/tmp/data`;
+jobs in flight are lost on restart, and the service sleeps when idle (your Stitcher's long-poll keeps it awake while it's connected).
+
+## Connect the apps
+- Stitcher app > side menu > RELAY SETTINGS: tick "Accept jobs", enter the Render URL + `STITCHER_TOKEN`.
+- Client app: set the URL once in `client/app/src/main/res/values/strings.xml` (`default_relay_url`) before building, so users need nothing.
+
+## Privacy
+No request logging, no IPs on disk (rate limiting uses salted hashes in RAM, reset on every restart), no labels or user IDs.
+Photos are deleted when the panorama is uploaded; the panorama is deleted `KEEP_AFTER_DOWNLOAD_MIN` (10) minutes after download;
+everything expires after `TTL_HOURS` (12). Job IDs and secrets are random. Note: Render itself keeps its own platform logs.
+
+## Settings (env)
+STITCHER_TOKEN (required), SENDER_KEY, MAX_FILE_MB=40, MAX_FILES=400, MAX_QUEUE=50, TTL_HOURS=12, LEASE_MIN=10,
+RATE_PER_MIN=30, KEEP_AFTER_DOWNLOAD_MIN=10, UPLOAD_STALE_MIN=90.
+
+## API additions in v2
+`GET /api/stitcher/next?wait=25` long-poll · `DELETE /api/jobs/:id` cancel · `GET /api/stitcher/stats` (token) · `/health` is minimal.
+Run `node test.js` to self-test.
