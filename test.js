@@ -21,6 +21,7 @@ const server = require('./server');
   for (const n of ['001_b.jpg', '000_a.jpg'])
     assert.equal((await fetch(base + '/api/jobs/' + job.id + '/files/' + n, { method: 'PUT', headers: H, body: Buffer.from('img' + n) })).status, 200);
   assert.equal((await fetch(base + '/api/jobs/' + job.id + '/files/..%2Fevil', { method: 'PUT', headers: H, body: 'x' })).status, 400);
+  const upSt = await j(await fetch(base + '/api/jobs/' + job.id, { headers: H })); assert.deepEqual(upSt.uploadedFiles, ['001_b.jpg', '000_a.jpg']);
   assert.equal((await fetch(base + '/api/jobs/' + job.id + '/submit', { method: 'POST', headers: H })).status, 200);
   assert.equal((await fetch(base + '/api/jobs/' + job.id + '/files/c.jpg', { method: 'PUT', headers: H, body: 'x' })).status, 409);
 
@@ -64,7 +65,7 @@ const server = require('./server');
   const got = await lp; assert.equal(got.status, 200); assert.equal((await got.json()).id, job.id);
   assert.equal((await fetch(base + '/api/jobs/' + job.id, { method: 'DELETE', headers: H3 })).status, 200);
   assert.equal((await fetch(base + '/api/jobs/' + job.id, { headers: H3 })).status, 404);
-  const hh = await j(await fetch(base + '/health')); assert.deepEqual(Object.keys(hh).sort(), ['needsKey', 'ok']);
+  const hh = await j(await fetch(base + '/health')); assert.deepEqual(Object.keys(hh).sort(), ['avgJobSec', 'needsKey', 'ok', 'storage']);
   const stt = await j(await fetch(base + '/api/stitcher/stats', { headers: W })); assert.ok(stt.totalStitched >= 1);
   assert.equal((await fetch(base + '/api/stitcher/stats')).status, 401);
   assert.equal((await fetch(base + '/')).headers.get('referrer-policy'), 'no-referrer');
