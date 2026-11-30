@@ -1,9 +1,11 @@
-# Render Blueprint: New + > Blueprint > pick this repo. (Disk requires a paid instance type.)
+# Render Blueprint: New + > Blueprint > pick this repo.
+# Tip: If you configure Cloudflare R2 or Backblaze B2 (S3_* env vars below),
+# large photos & panoramas bypass Render's disk/bandwidth, so you can use "plan: free" and remove the disk block!
 services:
   - type: web
     name: orbit360-relay
     runtime: docker
-    plan: starter            # needed for the persistent disk; "free" works too if you delete the disk block
+    plan: starter            # needed for the persistent disk; "free" works if you use S3_* (R2/B2) and remove the disk block
     healthCheckPath: /health
     autoDeploy: true
     envVars:
@@ -17,6 +19,17 @@ services:
         value: "50"
       - key: RATE_PER_MIN
         value: "30"
+      # Optional Cloudflare R2 / Backblaze B2 object storage (moves big files off Render):
+      - key: S3_ENDPOINT
+        sync: false          # e.g. https://<account_id>.r2.cloudflarestorage.com or https://s3.us-west-004.backblazeb2.com
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: S3_REGION
+        value: auto
     disk:
       name: orbit360-data
       mountPath: /data
