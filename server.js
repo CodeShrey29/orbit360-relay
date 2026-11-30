@@ -170,31 +170,60 @@ function readJson(req, limit = 65536) {
     req.on('error', reject);
   });
 }
-function saveStream(req, dest, maxBytes) {
+// Streams the request body to disk, hashing as it goes. Resolves {bytes, sha256}.
+// If `expectSha` is given and the upload does not match, the file is discarded and it rejects with err.code = 'BAD_HASH'.
+function saveStream(req, dest, maxBytes, expectSha) {
   return new Promise((resolve, reject) => {
     const tmp = dest + '.part';
     const out = fs.createWriteStream(tmp);
+    const hash = crypto.createHash('sha256');
     let n = 0, dead = false;
     req.on('data', (c) => {
-      n += c.length;
+      n += c.length; hash.update(c);
       if (n > maxBytes && !dead) { dead = true; out.destroy(); fs.unlink(tmp, () => {}); reject(new Error('file too large')); req.destroy(); }
     });
     req.pipe(out);
-    out.on('finish', () => { if (!dead) { fs.renameSync(tmp, dest); resolve(n); } });
+    out.on('finish', () => {
+      if (dead) return;
+      const sha = hash.digest('hex');
+      if (expectSha && String(expectSha).toLowerCase() !== sha) {
+        fs.unlink(tmp, () => {});
+        const e = new Error('checksum mismatch: upload was damaged in transit'); e.code = 'BAD_HASH'; return reject(e);
+      }
+      fs.renameSync(tmp, dest); resolve({ bytes: n, sha256: sha });
+    });
     out.on('error', (e) => { if (!dead) { dead = true; reject(e); } });
     req.on('error', (e) => { if (!dead) { dead = true; out.destroy(); reject(e); } });
   });
 }
-function streamFile(res, file, type, name) {
+// Serves a file with HTTP Range support so a dropped download of a huge panorama resumes instead of restarting.
+// onComplete() fires only when the last byte of the file has been written to the socket.
+function streamFile(req, res, file, type, name, extra = {}, onComplete = null) {
   if (!fs.existsSync(file)) return send(res, 404, { error: 'not found' });
   const st = fs.statSync(file);
-  res.writeHead(200, {
-    'Content-Type': type, 'Content-Length': st.size,
+  let start = 0, end = st.size - 1, code = 200;
+  const rg = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+  if (rg && (rg[1] !== '' || rg[2] !== '')) {
+    if (rg[1] === '') { start = Math.max(0, st.size - parseInt(rg[2], 10)); }
+    else { start = parseInt(rg[1], 10); if (rg[2] !== '') end = Math.min(end, parseInt(rg[2], 10)); }
+    if (!(start <= end) || start >= st.size) {
+      res.writeHead(416, { 'Content-Range': `bytes */${st.size}`, 'Access-Control-Allow-Origin': '*' });
+      return res.end();
+    }
+    code = 206;
+  }
+  const hdr = {
+    'Content-Type': type, 'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes',
     'Content-Disposition': `attachment; filename="${name}"`,
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': '*',
     'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
-  });
-  fs.createReadStream(file).pipe(res);
+    ...extra,
+  };
+  if (code === 206) hdr['Content-Range'] = `bytes ${start}-${end}/${st.size}`;
+  res.writeHead(code, hdr);
+  const rs = fs.createReadStream(file, { start, end });
+  rs.pipe(res);
+  if (onComplete && end === st.size - 1) res.on('finish', onComplete);
 }
 
 // simple per-IP rate limit on job creation / submit
@@ -245,6 +274,10 @@ const publicView = (j) => {
     avgJobSec: eta.avgJobSec, etaSec: eta.etaSec, etaText: eta.etaText,
   };
   if (j.state === 'uploading') out.uploadedFiles = j.files;
+  if (j.state === 'done') {
+    if (j.resultBytes) out.resultBytes = j.resultBytes;
+    if (j.resultSha256) out.resultSha256 = j.resultSha256;
+  }
   if (j.state === 'done' && j.storage === 's3' && S3_ENABLED) {
     out.resultUrl = s3Presign('GET', `jobs/${j.id}/result.jpg`, 1800);
   }
@@ -259,7 +292,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (p === '/' || p === '/index.html'))
       return send(res, 200, fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8'));
     if (req.method === 'GET' && p === '/health')
-      return send(res, 200, { ok: true, needsKey: !!SENDER_KEY, storage: S3_ENABLED ? 's3' : 'local', avgJobSec: avgStitchSec() });
+      return send(res, 200, { ok: true, version: 4, needsKey: !!SENDER_KEY, storage: S3_ENABLED ? 's3' : 'local', avgJobSec: avgStitchSec() });
 
     let m;
     // ---------- sender side ----------
@@ -321,7 +354,12 @@ const server = http.createServer(async (req, res) => {
       const name = decodeURIComponent(m[2]);
       if (!safeName(name)) return send(res, 400, { error: 'bad file name' });
       if (!j.files.includes(name) && j.files.length >= MAX_FILES) return send(res, 413, { error: 'too many files' });
-      await saveStream(req, path.join(dir(j.id), 'in', name), MAX_FILE_MB * 1024 * 1024);
+      try {
+        await saveStream(req, path.join(dir(j.id), 'in', name), MAX_FILE_MB * 1024 * 1024, req.headers['x-content-sha256']);
+      } catch (e) {
+        if (e.code === 'BAD_HASH') return send(res, 422, { error: e.message });
+        throw e;
+      }
       if (!j.files.includes(name)) j.files.push(name);
       save(j);
       return send(res, 200, { ok: true, files: j.files.length });
@@ -360,8 +398,10 @@ const server = http.createServer(async (req, res) => {
       const j = jobFor(req, m[1]);
       if (!j) return send(res, 404, { error: 'no such job' });
       if (j.state !== 'done') return send(res, 409, { error: 'not ready' });
-      if (!j.downloadedAt) { j.downloadedAt = Date.now(); save(j); }
+      const wantsAck = req.headers['x-client-acks'] === '1';
+      if (wantsAck) { j.ackMode = true; save(j); }
       if (j.storage === 's3' && S3_ENABLED) {
+        if (!j.downloadedAt && !wantsAck) { j.downloadedAt = Date.now(); save(j); }
         const signed = s3Presign('GET', `jobs/${j.id}/result.jpg`, 1800, {
           'response-content-disposition': `attachment; filename="panorama_${j.id}.jpg"`,
         });
@@ -369,7 +409,18 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(302, { Location: signed, 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
         return res.end();
       }
-      return streamFile(res, path.join(dir(j.id), 'result.jpg'), 'image/jpeg', `panorama_${j.id}.jpg`);
+      const extra = j.resultSha256 ? { 'X-Content-SHA256': j.resultSha256 } : {};
+      return streamFile(req, res, path.join(dir(j.id), 'result.jpg'), 'image/jpeg', `panorama_${j.id}.jpg`, extra,
+        () => { if (!j.downloadedAt && !j.ackMode) { j.downloadedAt = Date.now(); save(j); } });
+    }
+
+    // The client confirms it received AND verified the panorama: start the (short) delete timer now.
+    if ((m = p.match(/^\/api\/jobs\/([a-f0-9]+)\/ack$/)) && req.method === 'POST') {
+      const j = jobFor(req, m[1]);
+      if (!j) return send(res, 404, { error: 'no such job' });
+      if (j.state !== 'done') return send(res, 409, { error: 'not ready' });
+      if (!j.downloadedAt) { j.downloadedAt = Date.now(); save(j); }
+      return send(res, 200, { ok: true });
     }
 
     // ---------- stitcher side ----------
@@ -405,7 +456,7 @@ const server = http.createServer(async (req, res) => {
         const j = jobs.get(m[1]); const name = decodeURIComponent(m[2]);
         if (!j || !safeName(name) || !j.files.includes(name)) return send(res, 404, { error: 'not found' });
         j.lastBeat = Date.now();
-        return streamFile(res, path.join(dir(j.id), 'in', name), 'application/octet-stream', name);
+        return streamFile(req, res, path.join(dir(j.id), 'in', name), 'application/octet-stream', name);
       }
       if ((m = p.match(/^\/api\/stitcher\/jobs\/([a-f0-9]+)\/progress$/)) && req.method === 'POST') {
         const j = jobs.get(m[1]); if (!j) return send(res, 404, { error: 'no such job' });
@@ -416,6 +467,8 @@ const server = http.createServer(async (req, res) => {
       if ((m = p.match(/^\/api\/stitcher\/jobs\/([a-f0-9]+)\/done$/)) && req.method === 'POST') {
         const j = jobs.get(m[1]); if (!j) return send(res, 404, { error: 'no such job' });
         const b = await readJson(req).catch(() => ({}));
+        if (/^[a-f0-9]{64}$/i.test(String(b.sha256 || ''))) j.resultSha256 = String(b.sha256).toLowerCase();
+        if (Number(b.bytes) > 0) j.resultBytes = Number(b.bytes);
         j.state = 'done'; j.progress = 100; j.doneAt = Date.now(); totalStitched++;
         recordDuration(Number(b.elapsedMs) || (j.startedAt ? j.doneAt - j.startedAt : 0));
         save(j); saveStats();
@@ -427,7 +480,14 @@ const server = http.createServer(async (req, res) => {
       }
       if ((m = p.match(/^\/api\/stitcher\/jobs\/([a-f0-9]+)\/result$/)) && req.method === 'PUT') {
         const j = jobs.get(m[1]); if (!j) return send(res, 404, { error: 'no such job' });
-        await saveStream(req, path.join(dir(j.id), 'result.jpg'), 400 * 1024 * 1024);
+        let info;
+        try {
+          info = await saveStream(req, path.join(dir(j.id), 'result.jpg'), 400 * 1024 * 1024, req.headers['x-content-sha256']);
+        } catch (e) {
+          if (e.code === 'BAD_HASH') return send(res, 422, { error: e.message });
+          throw e;
+        }
+        j.resultBytes = info.bytes; j.resultSha256 = info.sha256;
         j.state = 'done'; j.progress = 100; j.doneAt = Date.now(); totalStitched++;
         if (j.startedAt) recordDuration(j.doneAt - j.startedAt);
         save(j); saveStats();
@@ -462,5 +522,5 @@ setInterval(() => {
 
 loadStats();
 loadJobs();
-if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v3 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
+if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v4 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
 module.exports = server;

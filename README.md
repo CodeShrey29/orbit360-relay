@@ -30,3 +30,9 @@ RATE_PER_MIN=30, KEEP_AFTER_DOWNLOAD_MIN=10, UPLOAD_STALE_MIN=90.
 ## API additions in v2
 `GET /api/stitcher/next?wait=25` long-poll · `DELETE /api/jobs/:id` cancel · `GET /api/stitcher/stats` (token) · `/health` is minimal.
 Run `node test.js` to self-test.
+
+## v4 (lossless delivery)
+- Sender uploads may carry `x-content-sha256`; a mismatch is rejected with HTTP 422.
+- The relay stores the panorama's size + SHA-256 and returns them as `resultBytes` / `resultSha256` in job status.
+- `GET /api/jobs/:id/result` supports HTTP `Range` (resume).
+- Clients that send `x-client-acks: 1` get the result kept until they call `POST /api/jobs/:id/ack` (then it is deleted after KEEP_AFTER_DOWNLOAD_MIN). Older clients: timer starts when a download completes.

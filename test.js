@@ -65,11 +65,48 @@ const server = require('./server');
   const got = await lp; assert.equal(got.status, 200); assert.equal((await got.json()).id, job.id);
   assert.equal((await fetch(base + '/api/jobs/' + job.id, { method: 'DELETE', headers: H3 })).status, 200);
   assert.equal((await fetch(base + '/api/jobs/' + job.id, { headers: H3 })).status, 404);
-  const hh = await j(await fetch(base + '/health')); assert.deepEqual(Object.keys(hh).sort(), ['avgJobSec', 'needsKey', 'ok', 'storage']);
+  const hh = await j(await fetch(base + '/health')); assert.deepEqual(Object.keys(hh).sort(), ['avgJobSec', 'needsKey', 'ok', 'storage', 'version']);
   const stt = await j(await fetch(base + '/api/stitcher/stats', { headers: W })); assert.ok(stt.totalStitched >= 1);
   assert.equal((await fetch(base + '/api/stitcher/stats')).status, 401);
   assert.equal((await fetch(base + '/')).headers.get('referrer-policy'), 'no-referrer');
   assert.ok((await (await fetch(base + '/')).text()).includes('Orbit360'));
+
+  // ---- v4: checksums, resumable (Range) result download, ack-based deletion ----
+  const crypto = require('crypto');
+  const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+  job = await j(await fetch(base + '/api/jobs', { method: 'POST', headers: S, body: '{}' }));
+  const H4 = { 'x-job-secret': job.secret };
+  const frame = Buffer.from('FRAMEDATA-0123456789');
+  // damaged upload is rejected, intact upload accepted
+  assert.equal((await fetch(base + '/api/jobs/' + job.id + '/files/a.jpg', { method: 'PUT', headers: { ...H4, 'x-content-sha256': sha('other') }, body: frame })).status, 422);
+  assert.equal((await fetch(base + '/api/jobs/' + job.id + '/files/a.jpg', { method: 'PUT', headers: { ...H4, 'x-content-sha256': sha(frame) }, body: frame })).status, 200);
+  await fetch(base + '/api/jobs/' + job.id + '/submit', { method: 'POST', headers: H4 });
+  await fetch(base + '/api/stitcher/next', { headers: W });
+  // stitcher uploads a "panorama"; wrong checksum refused, right one stored
+  const pano = crypto.randomBytes(100000);
+  assert.equal((await fetch(base + '/api/stitcher/jobs/' + job.id + '/result', { method: 'PUT', headers: { ...W, 'x-content-sha256': sha('nope') }, body: pano })).status, 422);
+  assert.equal((await fetch(base + '/api/stitcher/jobs/' + job.id + '/result', { method: 'PUT', headers: { ...W, 'x-content-sha256': sha(pano) }, body: pano })).status, 200);
+  st = await j(await fetch(base + '/api/jobs/' + job.id, { headers: H4 }));
+  assert.equal(st.state, 'done'); assert.equal(st.resultBytes, pano.length); assert.equal(st.resultSha256, sha(pano));
+  // resumable download: first 30000 bytes, then the rest via Range
+  const full = await fetch(base + '/api/jobs/' + job.id + '/result', { headers: { ...H4, 'x-client-acks': '1' } });
+  assert.equal(full.headers.get('x-content-sha256'), sha(pano));
+  assert.equal(Buffer.compare(Buffer.from(await full.arrayBuffer()), pano), 0);
+  const r1 = await fetch(base + '/api/jobs/' + job.id + '/result', { headers: { ...H4, 'x-client-acks': '1', range: 'bytes=0-29999' } });
+  assert.equal(r1.status, 206); const b1 = Buffer.from(await r1.arrayBuffer());
+  const r2 = await fetch(base + '/api/jobs/' + job.id + '/result', { headers: { ...H4, 'x-client-acks': '1', range: 'bytes=30000-' } });
+  assert.equal(r2.status, 206); assert.equal(r2.headers.get('content-range'), `bytes 30000-${pano.length - 1}/${pano.length}`);
+  assert.equal(Buffer.compare(Buffer.concat([b1, Buffer.from(await r2.arrayBuffer())]), pano), 0);
+  assert.equal((await fetch(base + '/api/jobs/' + job.id + '/result', { headers: { ...H4, range: 'bytes=999999-' } })).status, 416);
+  // new clients: nothing starts the delete timer until they ack
+  const raw = JSON.parse(require('fs').readFileSync(process.env.DATA_DIR + '/' + job.id + '/job.json', 'utf8'));
+  assert.ok(!raw.downloadedAt, 'must not start delete timer before ack');
+  assert.equal((await fetch(base + '/api/jobs/' + job.id + '/ack', { method: 'POST', headers: H4 })).status, 200);
+  const raw2 = JSON.parse(require('fs').readFileSync(process.env.DATA_DIR + '/' + job.id + '/job.json', 'utf8'));
+  assert.ok(raw2.downloadedAt, 'ack starts delete timer');
+  assert.equal((await fetch(base + '/api/jobs/' + job.id + '/ack', { method: 'POST', headers: { 'x-job-secret': 'bad' } })).status, 404);
+  console.log('v4 checks passed');
+
   console.log('ALL TESTS PASSED');
   process.exit(0);
 })().catch((e) => { console.error('FAIL', e); process.exit(1); });
