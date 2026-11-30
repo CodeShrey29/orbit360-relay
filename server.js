@@ -1,11 +1,13 @@
 'use strict';
-// Orbit360 Relay v2 - zero dependencies (Node 18+).
-// Privacy: no request logging, no IPs stored on disk (rate limiting keeps salted hashes in RAM only),
-// no labels/metadata kept, results deleted shortly after download, everything expires.
-// Senders (app or browser) upload photos -> job queued -> your Stitcher phone claims it,
-// stitches, uploads the panorama -> sender downloads the result.
+// Orbit360 Relay v3 - zero dependencies (Node 18+).
+// Features:
+// - Optional Cloudflare R2 / Backblaze B2 (S3-compatible) direct presigned URLs so big files bypass Render disk/bandwidth.
+// - Resumable uploads (GET /api/jobs/:id includes uploadedFiles).
+// - Rolling average stitch duration & human-readable ETA ("about 3 min").
+// - Privacy: no request logging, no IPs stored on disk, results deleted shortly after download, everything expires.
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -16,12 +18,20 @@ const STITCHER_TOKEN = process.env.STITCHER_TOKEN || '';       // REQUIRED: secr
 const SENDER_KEY = process.env.SENDER_KEY || '';               // optional: if set, senders must send x-sender-key
 const MAX_FILE_MB = parseInt(process.env.MAX_FILE_MB || '40', 10);
 const MAX_FILES = parseInt(process.env.MAX_FILES || '400', 10);
-const KEEP_AFTER_DOWNLOAD_MIN = parseInt(process.env.KEEP_AFTER_DOWNLOAD_MIN || '10', 10); // delete result this long after first download
-const UPLOAD_STALE_MIN = parseInt(process.env.UPLOAD_STALE_MIN || '90', 10);          // drop abandoned uploads
+const KEEP_AFTER_DOWNLOAD_MIN = parseInt(process.env.KEEP_AFTER_DOWNLOAD_MIN || '10', 10);
+const UPLOAD_STALE_MIN = parseInt(process.env.UPLOAD_STALE_MIN || '90', 10);
 const MAX_QUEUE = parseInt(process.env.MAX_QUEUE || '50', 10);
 const TTL_HOURS = parseInt(process.env.TTL_HOURS || '12', 10);
-const LEASE_MIN = parseInt(process.env.LEASE_MIN || '10', 10);  // re-queue if stitcher goes silent
+const LEASE_MIN = parseInt(process.env.LEASE_MIN || '10', 10);
 const RATE_PER_MIN = parseInt(process.env.RATE_PER_MIN || '30', 10);
+
+// Optional S3-compatible object storage (Cloudflare R2 / Backblaze B2)
+const S3_ENDPOINT = (process.env.S3_ENDPOINT || '').trim().replace(/\/+$/, '');
+const S3_BUCKET = (process.env.S3_BUCKET || '').trim();
+const S3_ACCESS_KEY_ID = (process.env.S3_ACCESS_KEY_ID || '').trim();
+const S3_SECRET_ACCESS_KEY = (process.env.S3_SECRET_ACCESS_KEY || '').trim();
+const S3_REGION = (process.env.S3_REGION || 'auto').trim();
+const S3_ENABLED = !!(S3_ENDPOINT && S3_BUCKET && S3_ACCESS_KEY_ID && S3_SECRET_ACCESS_KEY);
 
 if (!STITCHER_TOKEN) {
   console.error('Set STITCHER_TOKEN (long random string) before starting.');
@@ -29,12 +39,101 @@ if (!STITCHER_TOKEN) {
 }
 fs.mkdirSync(DATA, { recursive: true });
 
+// ---------- Zero-dependency AWS SigV4 Presigner & S3 helper (for R2 / Backblaze B2) ----------
+const sha256Hex = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const hmac = (k, s) => crypto.createHmac('sha256', k).update(s).digest();
+const encRfc3986 = (str) => encodeURIComponent(str).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+
+function s3Presign(method, objectKey, expiresSec = 3600, extraQuery = {}) {
+  const ep = new URL(S3_ENDPOINT);
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const scope = `${dateStamp}/${S3_REGION}/s3/aws4_request`;
+  const cleanKey = objectKey.replace(/^\/+/, '');
+  const basePath = ep.pathname.replace(/\/+$/, '');
+  const canonicalUri = `${basePath}/${encRfc3986(S3_BUCKET)}/${cleanKey.split('/').map(encRfc3986).join('/')}`;
+
+  const q = Object.assign({
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${S3_ACCESS_KEY_ID}/${scope}`,
+    'X-Amz-Date': amzDate,
+    'X-Amz-Expires': String(expiresSec),
+    'X-Amz-SignedHeaders': 'host',
+  }, extraQuery);
+
+  const canonicalQuery = Object.keys(q).sort()
+    .map((k) => `${encRfc3986(k)}=${encRfc3986(q[k])}`).join('&');
+  const canonicalHeaders = `host:${ep.host}\n`;
+  const canonicalReq = `${method}\n${canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\nhost\nUNSIGNED-PAYLOAD`;
+  const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonicalReq)}`;
+  const kDate = hmac('AWS4' + S3_SECRET_ACCESS_KEY, dateStamp);
+  const kRegion = hmac(kDate, S3_REGION);
+  const kService = hmac(kRegion, 's3');
+  const kSigning = hmac(kService, 'aws4_request');
+  const sig = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex');
+
+  return `${ep.origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${sig}`;
+}
+
+function s3DeleteObject(objectKey) {
+  if (!S3_ENABLED) return;
+  try {
+    const u = new URL(s3Presign('DELETE', objectKey, 300));
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request(u, { method: 'DELETE' }, (r) => r.resume());
+    req.on('error', () => {});
+    req.end();
+  } catch (_) { /* best effort */ }
+}
+
+function s3CleanupJob(j) {
+  if (!S3_ENABLED || !j) return;
+  for (const name of (j.files || [])) s3DeleteObject(`jobs/${j.id}/in/${name}`);
+  s3DeleteObject(`jobs/${j.id}/result.jpg`);
+}
+
+// ---------- Job Store & Rolling ETA Stats ----------
 const jobs = new Map(); // id -> job
 let totalStitched = 0;
+let recentDurationsMs = []; // rolling window of last 20 stitch durations
+const STATS_FILE = path.join(DATA, 'stats.json');
 const dir = (id) => path.join(DATA, id);
+
+function loadStats() {
+  try {
+    const s = JSON.parse(fs.readFileSync(STATS_FILE, 'utf8'));
+    if (typeof s.totalStitched === 'number') totalStitched = s.totalStitched;
+    if (Array.isArray(s.recentDurationsMs)) recentDurationsMs = s.recentDurationsMs.filter((n) => Number.isFinite(n) && n > 0).slice(-20);
+  } catch (_) { /* fresh */ }
+}
+function saveStats() {
+  try { fs.writeFileSync(STATS_FILE, JSON.stringify({ totalStitched, recentDurationsMs })); } catch (_) {}
+}
+function recordDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 2000 || ms > 3600_000) return;
+  recentDurationsMs.push(Math.round(ms));
+  if (recentDurationsMs.length > 20) recentDurationsMs.shift();
+  saveStats();
+}
+function avgStitchSec() {
+  if (!recentDurationsMs.length) return null;
+  const avgMs = recentDurationsMs.reduce((a, b) => a + b, 0) / recentDurationsMs.length;
+  return Math.max(5, Math.round(avgMs / 1000));
+}
+function formatEtaText(sec) {
+  if (sec == null) return null;
+  if (sec < 45) return 'less than 1 min';
+  const mins = Math.round(sec / 60);
+  if (mins <= 1) return 'about 1 min';
+  if (mins < 60) return `about ${mins} min`;
+  const hrs = Math.round(mins / 60);
+  return `about ${hrs} hr`;
+}
 
 function loadJobs() {
   for (const id of fs.readdirSync(DATA)) {
+    if (id === 'stats.json') continue;
     try {
       const j = JSON.parse(fs.readFileSync(path.join(DATA, id, 'job.json'), 'utf8'));
       if (j.state === 'processing') j.state = 'queued';
@@ -106,7 +205,7 @@ function limited(ip) {
   arr.push(now); hits.set(ip, arr);
   return arr.length > RATE_PER_MIN;
 }
-const SALT = crypto.randomBytes(16); // new every boot, never written to disk
+const SALT = crypto.randomBytes(16);
 const ipOf = (req) => crypto.createHash('sha256').update(SALT)
   .update((req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim()).digest('hex').slice(0, 20);
 
@@ -120,14 +219,37 @@ function jobFor(req, id) {
   if (!j) return null;
   return safeEq(req.headers['x-job-secret'] || '', j.secret) ? j : null;
 }
-const publicView = (j) => ({
-  id: j.id, state: j.state, progress: j.progress || 0, error: j.error || null,
-  files: j.files.length, queuePosition: j.state === 'queued' ? queuePos(j) : 0,
-  resultReady: j.state === 'done',
-});
 function queuePos(j) {
   return [...jobs.values()].filter((x) => x.state === 'queued').sort((a, b) => a.submittedAt - b.submittedAt).findIndex((x) => x.id === j.id) + 1;
 }
+function computeEta(j, qPos) {
+  const avg = avgStitchSec();
+  if (!avg) return { avgJobSec: null, etaSec: null, etaText: null };
+  let etaSec = null;
+  if (j.state === 'queued') {
+    etaSec = Math.max(10, qPos * avg);
+  } else if (j.state === 'processing') {
+    const p = Math.max(0, Math.min(99, j.progress || 0));
+    etaSec = Math.max(10, Math.round(avg * (1 - p / 100)));
+  }
+  return { avgJobSec: avg, etaSec, etaText: formatEtaText(etaSec) };
+}
+const publicView = (j) => {
+  const qPos = j.state === 'queued' ? queuePos(j) : 0;
+  const eta = computeEta(j, qPos);
+  const out = {
+    id: j.id, state: j.state, progress: j.progress || 0, error: j.error || null,
+    files: j.files.length, queuePosition: qPos,
+    resultReady: j.state === 'done',
+    storage: j.storage || (S3_ENABLED ? 's3' : 'local'),
+    avgJobSec: eta.avgJobSec, etaSec: eta.etaSec, etaText: eta.etaText,
+  };
+  if (j.state === 'uploading') out.uploadedFiles = j.files;
+  if (j.state === 'done' && j.storage === 's3' && S3_ENABLED) {
+    out.resultUrl = s3Presign('GET', `jobs/${j.id}/result.jpg`, 1800);
+  }
+  return out;
+};
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -137,7 +259,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (p === '/' || p === '/index.html'))
       return send(res, 200, fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8'));
     if (req.method === 'GET' && p === '/health')
-      return send(res, 200, { ok: true, needsKey: !!SENDER_KEY });
+      return send(res, 200, { ok: true, needsKey: !!SENDER_KEY, storage: S3_ENABLED ? 's3' : 'local', avgJobSec: avgStitchSec() });
 
     let m;
     // ---------- sender side ----------
@@ -148,15 +270,50 @@ const server = http.createServer(async (req, res) => {
         return send(res, 503, { error: 'queue full, try later' });
       const body = await readJson(req, 2 * 1024 * 1024);
       const id = rid(8), secret = rid(16);
+      const storage = S3_ENABLED ? 's3' : 'local';
       fs.mkdirSync(path.join(dir(id), 'in'), { recursive: true });
       const j = {
         id, secret, state: 'uploading', progress: 0, files: [], createdAt: Date.now(), submittedAt: 0,
-        options: { ...(body.options || {}) }, label: '',
+        options: { ...(body.options || {}) }, label: '', storage,
         lastBeat: Date.now(),
       };
       jobs.set(id, j); save(j);
-      return send(res, 201, { id, secret, maxFileMB: MAX_FILE_MB, maxFiles: MAX_FILES });
+      return send(res, 201, { id, secret, maxFileMB: MAX_FILE_MB, maxFiles: MAX_FILES, storage });
     }
+
+    // Batch presigned PUT URLs for direct R2/B2 upload
+    if ((m = p.match(/^\/api\/jobs\/([a-f0-9]+)\/upload-urls$/)) && req.method === 'POST') {
+      const j = jobFor(req, m[1]);
+      if (!j) return send(res, 404, { error: 'no such job' });
+      if (j.state !== 'uploading') return send(res, 409, { error: 'job already submitted' });
+      if (!S3_ENABLED || j.storage !== 's3') return send(res, 400, { error: 's3 storage not enabled' });
+      const body = await readJson(req, 256 * 1024);
+      const names = Array.isArray(body.names) ? body.names : [];
+      if (names.length > MAX_FILES) return send(res, 413, { error: 'too many files' });
+      const urls = {};
+      for (const raw of names) {
+        const name = String(raw);
+        if (!safeName(name)) return send(res, 400, { error: 'bad file name: ' + name });
+        urls[name] = s3Presign('PUT', `jobs/${j.id}/in/${name}`, 3600);
+      }
+      return send(res, 200, { urls, uploadedFiles: j.files });
+    }
+
+    // Confirm a single uploaded file (useful for S3 resumable progress tracking)
+    if ((m = p.match(/^\/api\/jobs\/([a-f0-9]+)\/files\/([^/]+)\/confirm$/)) && req.method === 'POST') {
+      const j = jobFor(req, m[1]);
+      if (!j) return send(res, 404, { error: 'no such job' });
+      if (j.state !== 'uploading') return send(res, 409, { error: 'job already submitted' });
+      const name = decodeURIComponent(m[2]);
+      if (!safeName(name)) return send(res, 400, { error: 'bad file name' });
+      if (!j.files.includes(name)) {
+        if (j.files.length >= MAX_FILES) return send(res, 413, { error: 'too many files' });
+        j.files.push(name);
+        save(j);
+      }
+      return send(res, 200, { ok: true, files: j.files.length });
+    }
+
     if ((m = p.match(/^\/api\/jobs\/([a-f0-9]+)\/files\/([^/]+)$/)) && req.method === 'PUT') {
       const j = jobFor(req, m[1]);
       if (!j) return send(res, 404, { error: 'no such job' });
@@ -169,28 +326,49 @@ const server = http.createServer(async (req, res) => {
       save(j);
       return send(res, 200, { ok: true, files: j.files.length });
     }
+
     if ((m = p.match(/^\/api\/jobs\/([a-f0-9]+)\/submit$/)) && req.method === 'POST') {
       const j = jobFor(req, m[1]);
       if (!j) return send(res, 404, { error: 'no such job' });
+      const body = await readJson(req, 256 * 1024).catch(() => ({}));
+      if (j.storage === 's3' && Array.isArray(body.files)) {
+        for (const raw of body.files) {
+          const name = String(raw);
+          if (safeName(name) && !j.files.includes(name) && j.files.length < MAX_FILES) j.files.push(name);
+        }
+      }
       if (j.files.length < 1) return send(res, 400, { error: 'no files uploaded' });
       if (j.state === 'uploading') { j.state = 'queued'; j.submittedAt = Date.now(); save(j); }
       return send(res, 200, publicView(j));
     }
+
     if ((m = p.match(/^\/api\/jobs\/([a-f0-9]+)$/)) && req.method === 'GET') {
       const j = jobFor(req, m[1]);
       return j ? send(res, 200, publicView(j)) : send(res, 404, { error: 'no such job' });
     }
+
     if ((m = p.match(/^\/api\/jobs\/([a-f0-9]+)$/)) && req.method === 'DELETE') {
       const j = jobFor(req, m[1]);
       if (!j) return send(res, 404, { error: 'no such job' });
-      jobs.delete(j.id); fs.rm(dir(j.id), { recursive: true, force: true }, () => {});
+      jobs.delete(j.id);
+      s3CleanupJob(j);
+      fs.rm(dir(j.id), { recursive: true, force: true }, () => {});
       return send(res, 200, { ok: true });
     }
+
     if ((m = p.match(/^\/api\/jobs\/([a-f0-9]+)\/result$/)) && req.method === 'GET') {
       const j = jobFor(req, m[1]);
       if (!j) return send(res, 404, { error: 'no such job' });
       if (j.state !== 'done') return send(res, 409, { error: 'not ready' });
       if (!j.downloadedAt) { j.downloadedAt = Date.now(); save(j); }
+      if (j.storage === 's3' && S3_ENABLED) {
+        const signed = s3Presign('GET', `jobs/${j.id}/result.jpg`, 1800, {
+          'response-content-disposition': `attachment; filename="panorama_${j.id}.jpg"`,
+        });
+        if (url.searchParams.get('json') === '1') return send(res, 200, { url: signed });
+        res.writeHead(302, { Location: signed, 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+        return res.end();
+      }
       return streamFile(res, path.join(dir(j.id), 'result.jpg'), 'image/jpeg', `panorama_${j.id}.jpg`);
     }
 
@@ -198,15 +376,21 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/stitcher/')) {
       if (!stitcherAuthed(req)) return send(res, 401, { error: 'bad stitcher token' });
       if (req.method === 'GET' && p === '/api/stitcher/next') {
-        // long-poll: ?wait=25 holds the request until a job arrives (instant pickup, fewer requests)
         const waitMs = Math.max(0, Math.min(30, parseInt(url.searchParams.get('wait') || '0', 10) || 0)) * 1000;
         const until = Date.now() + waitMs;
         let gone = false; req.on('close', () => { gone = true; });
         for (;;) {
           const q = [...jobs.values()].filter((j) => j.state === 'queued').sort((a, b) => a.submittedAt - b.submittedAt);
           if (q.length) {
-            const j = q[0]; j.state = 'processing'; j.lastBeat = Date.now(); j.progress = 0; save(j);
-            return send(res, 200, { id: j.id, files: j.files, options: j.options, label: j.label });
+            const j = q[0]; j.state = 'processing'; j.startedAt = Date.now(); j.lastBeat = Date.now(); j.progress = 0; save(j);
+            const payload = { id: j.id, files: j.files, options: j.options, label: j.label, storage: j.storage || 'local' };
+            if (j.storage === 's3' && S3_ENABLED) {
+              const downloadUrls = {};
+              for (const f of j.files) downloadUrls[f] = s3Presign('GET', `jobs/${j.id}/in/${f}`, 3600);
+              payload.downloadUrls = downloadUrls;
+              payload.resultUploadUrl = s3Presign('PUT', `jobs/${j.id}/result.jpg`, 3600);
+            }
+            return send(res, 200, payload);
           }
           if (gone || Date.now() >= until) return send(res, 204, '');
           await new Promise((r) => setTimeout(r, 400));
@@ -215,7 +399,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET' && p === '/api/stitcher/stats') {
         const c = { queued: 0, processing: 0, done: 0, failed: 0, uploading: 0 };
         for (const j of jobs.values()) c[j.state] = (c[j.state] || 0) + 1;
-        return send(res, 200, { ...c, totalStitched, uptimeSec: Math.round(process.uptime()) });
+        return send(res, 200, { ...c, totalStitched, avgJobSec: avgStitchSec(), storage: S3_ENABLED ? 's3' : 'local', uptimeSec: Math.round(process.uptime()) });
       }
       if ((m = p.match(/^\/api\/stitcher\/jobs\/([a-f0-9]+)\/files\/([^/]+)$/)) && req.method === 'GET') {
         const j = jobs.get(m[1]); const name = decodeURIComponent(m[2]);
@@ -229,11 +413,24 @@ const server = http.createServer(async (req, res) => {
         j.progress = Math.max(0, Math.min(100, Math.round(+b.pct || 0))); j.lastBeat = Date.now(); save(j);
         return send(res, 200, { ok: true });
       }
+      if ((m = p.match(/^\/api\/stitcher\/jobs\/([a-f0-9]+)\/done$/)) && req.method === 'POST') {
+        const j = jobs.get(m[1]); if (!j) return send(res, 404, { error: 'no such job' });
+        const b = await readJson(req).catch(() => ({}));
+        j.state = 'done'; j.progress = 100; j.doneAt = Date.now(); totalStitched++;
+        recordDuration(Number(b.elapsedMs) || (j.startedAt ? j.doneAt - j.startedAt : 0));
+        save(j); saveStats();
+        if (j.storage === 's3' && S3_ENABLED) {
+          for (const name of (j.files || [])) s3DeleteObject(`jobs/${j.id}/in/${name}`);
+        }
+        fs.rm(path.join(dir(j.id), 'in'), { recursive: true, force: true }, () => {});
+        return send(res, 200, { ok: true });
+      }
       if ((m = p.match(/^\/api\/stitcher\/jobs\/([a-f0-9]+)\/result$/)) && req.method === 'PUT') {
         const j = jobs.get(m[1]); if (!j) return send(res, 404, { error: 'no such job' });
         await saveStream(req, path.join(dir(j.id), 'result.jpg'), 400 * 1024 * 1024);
-        j.state = 'done'; j.progress = 100; j.doneAt = Date.now(); totalStitched++; save(j);
-        // originals are no longer needed
+        j.state = 'done'; j.progress = 100; j.doneAt = Date.now(); totalStitched++;
+        if (j.startedAt) recordDuration(j.doneAt - j.startedAt);
+        save(j); saveStats();
         fs.rm(path.join(dir(j.id), 'in'), { recursive: true, force: true }, () => {});
         return send(res, 200, { ok: true });
       }
@@ -256,13 +453,14 @@ setInterval(() => {
   for (const j of jobs.values()) {
     if (j.state === 'processing' && now - j.lastBeat > LEASE_MIN * 60000) { j.state = 'queued'; save(j); }
     const age = now - (j.doneAt || j.createdAt);
-    if (j.state === 'uploading' && now - j.createdAt > UPLOAD_STALE_MIN * 60000) { jobs.delete(j.id); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); continue; }
-    if (j.downloadedAt && now - j.downloadedAt > KEEP_AFTER_DOWNLOAD_MIN * 60000) { jobs.delete(j.id); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); continue; }
-    if (age > TTL_HOURS * 3600000) { jobs.delete(j.id); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); }
+    if (j.state === 'uploading' && now - j.createdAt > UPLOAD_STALE_MIN * 60000) { jobs.delete(j.id); s3CleanupJob(j); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); continue; }
+    if (j.downloadedAt && now - j.downloadedAt > KEEP_AFTER_DOWNLOAD_MIN * 60000) { jobs.delete(j.id); s3CleanupJob(j); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); continue; }
+    if (age > TTL_HOURS * 3600000) { jobs.delete(j.id); s3CleanupJob(j); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); }
   }
   for (const [ip, arr] of hits) if (!arr.some((t) => now - t < 60000)) hits.delete(ip);
 }, 30000).unref();
 
+loadStats();
 loadJobs();
-if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay on :${PORT}`));
+if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v3 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
 module.exports = server;

@@ -10,7 +10,7 @@
   @media (prefers-color-scheme: light) { :root { --bg:#faf7ef; --card:#fff; --fg:#17150f; --mut:#6d6858; --line:#e4dfcf; } }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
-  main { max-width:620px; margin:0 auto; padding:28px 16px 48px; }
+  main { max-width:680px; margin:0 auto; padding:28px 16px 48px; }
   .logo { font-weight:700; letter-spacing:.14em; font-size:13px; color:var(--gold); text-transform:uppercase; }
   h1 { font-size:26px; margin:6px 0 4px; }
   .sub { color:var(--mut); margin:0 0 22px; }
@@ -19,8 +19,8 @@
   .drop.over, .drop:hover { border-color:var(--gold); color:var(--fg); }
   .drop b { color:var(--fg); display:block; font-size:17px; margin-bottom:4px; }
   input[type=file] { display:none; }
-  .row { display:flex; gap:10px; margin-top:12px; flex-wrap:wrap; }
-  button { font:inherit; font-weight:600; border:0; border-radius:999px; padding:12px 22px; cursor:pointer; background:var(--gold); color:#111; }
+  .row { display:flex; gap:10px; margin-top:12px; flex-wrap:wrap; align-items:center; }
+  button { font:inherit; font-weight:600; border:0; border-radius:999px; padding:11px 20px; cursor:pointer; background:var(--gold); color:#111; }
   button.ghost { background:transparent; color:var(--fg); border:1px solid var(--line); }
   button:disabled { opacity:.35; cursor:default; }
   input.key { width:100%; padding:12px 14px; border-radius:12px; border:1px solid var(--line); background:transparent; color:var(--fg); font:inherit; margin-top:12px; }
@@ -28,8 +28,14 @@
   .bar i { display:block; height:100%; width:0; background:var(--gold); transition:width .3s; }
   .msg { font-weight:600; } .err { color:var(--err); } .ok { color:var(--ok); }
   .small { font-size:13px; color:var(--mut); }
-  img.res { width:100%; border-radius:12px; margin-top:12px; }
-  a.dl { display:inline-block; text-decoration:none; background:var(--gold); color:#111; font-weight:600; padding:12px 22px; border-radius:999px; margin-top:12px; }
+  .viewer-wrap { position:relative; width:100%; height:360px; border-radius:14px; overflow:hidden; background:#000; margin-top:12px; touch-action:none; }
+  .viewer-wrap canvas { width:100%; height:100%; display:block; cursor:grab; }
+  .viewer-wrap canvas:active { cursor:grabbing; }
+  .viewer-hud { position:absolute; bottom:10px; left:10px; right:10px; display:flex; justify-content:space-between; align-items:center; pointer-events:none; }
+  .viewer-hud span { background:rgba(0,0,0,.55); color:#fff; font-size:12px; padding:5px 10px; border-radius:999px; pointer-events:auto; }
+  .viewer-btns { display:flex; gap:6px; pointer-events:auto; }
+  .viewer-btns button { padding:6px 12px; font-size:12px; background:rgba(20,20,22,.8); color:#fff; border:1px solid rgba(255,255,255,.2); }
+  a.dl { display:inline-block; text-decoration:none; background:var(--gold); color:#111; font-weight:600; padding:11px 20px; border-radius:999px; }
   ul.tips { margin:8px 0 0; padding-left:18px; color:var(--mut); font-size:14px; }
 </style>
 </head>
@@ -37,9 +43,9 @@
 <main>
   <div class="logo">Orbit360</div>
   <h1>Stitch your 360° panorama</h1>
-  <p class="sub">Upload a capture folder from the Orbit360 app. We stitch it in the cloud and send back a seamless, band-free panorama.</p>
+  <p class="sub">Upload a capture folder from the Orbit360 app. We stitch it in the cloud and let you explore &amp; download the 360° result.</p>
 
-  <div class="card">
+  <div class="card" id="uploadCard">
     <label class="drop" id="drop" for="files">
       <b>Tap to choose your capture files</b>
       Select all frame photos <u>and</u> <code>sweep_metadata.json</code><br>(or drag &amp; drop them here)
@@ -61,7 +67,7 @@
     <ul class="tips">
       <li>No accounts, no tracking, no IP addresses saved.</li>
       <li>Your photos are deleted the moment the panorama is ready.</li>
-      <li>The panorama is removed shortly after you download it.</li>
+      <li>Temporary view links expire automatically and are never stored permanently.</li>
     </ul>
   </div>
 </main>
@@ -88,7 +94,7 @@ const hdr = (extra) => { const h = Object.assign({}, extra || {}); const k = $('
 const sleep = (ms) => new Promise(ok => setTimeout(ok, ms));
 const fail = async (r, fallback) => { let m = fallback; try { m = (await r.json()).error || m; } catch(e){} throw new Error(m); };
 
-async function put(url, headers, body) {   // retry flaky mobile connections
+async function put(url, headers, body) {
   for (let a = 0; a < 4; a++) {
     if (aborted) throw new Error('Cancelled');
     try { const r = await fetch(url, { method:'PUT', headers, body }); if (r.ok) return r; if (r.status < 500) await fail(r, 'upload failed'); }
@@ -97,6 +103,126 @@ async function put(url, headers, body) {   // retry flaky mobile connections
   }
   throw new Error('Upload failed – check your connection');
 }
+
+// ---------- Zero-dependency WebGL 360° Equirectangular Sphere Viewer ----------
+function mount360Viewer(container, imgSrc) {
+  container.innerHTML = '<div class="viewer-wrap"><canvas></canvas><div class="viewer-hud"><span>Drag to look around · Scroll/pinch to zoom</span><div class="viewer-btns"><button type="button" class="autoBtn">Auto</button><button type="button" class="fsBtn">Fullscreen</button></div></div></div>';
+  const wrap = container.querySelector('.viewer-wrap');
+  const canvas = wrap.querySelector('canvas');
+  const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+  if (!gl) { container.innerHTML = '<img style="width:100%;border-radius:12px" src="' + imgSrc + '" alt="Panorama">'; return; }
+
+  const vs = 'attribute vec2 p; varying vec2 v; void main(){ v=p; gl_Position=vec4(p,0.0,1.0); }';
+  const fs = 'precision highp float; varying vec2 v; uniform sampler2D tex; uniform float yaw, pitch, fov, aspect; void main(){' +
+    'float th = tan(radians(fov)*0.5); vec3 dir = normalize(vec3(v.x*th*aspect, v.y*th, -1.0));' +
+    'float cp=cos(pitch), sp=sin(pitch); vec3 d1 = vec3(dir.x, dir.y*cp - dir.z*sp, dir.y*sp + dir.z*cp);' +
+    'float cy=cos(yaw), sy=sin(yaw); vec3 d2 = vec3(d1.x*cy + d1.z*sy, d1.y, -d1.x*sy + d1.z*cy);' +
+    'float u = 0.5 + atan(d2.x, -d2.z) / 6.28318530718; float w = 0.5 - asin(clamp(d2.y,-1.0,1.0)) / 3.14159265359;' +
+    'gl_FragColor = texture2D(tex, vec2(u, w)); }';
+  const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+  let yaw = 0, pitch = 0, fov = 85, autoRot = true, ready = false;
+  const img = new Image(); img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    ready = true;
+  };
+  img.src = imgSrc;
+
+  let dragging = false, lx = 0, ly = 0, pinchD = 0;
+  canvas.addEventListener('pointerdown', e => { dragging = true; autoRot = false; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    yaw -= (e.clientX - lx) * 0.0045 * (fov / 85);
+    pitch = Math.max(-1.45, Math.min(1.45, pitch + (e.clientY - ly) * 0.0045 * (fov / 85)));
+    lx = e.clientX; ly = e.clientY;
+  });
+  canvas.addEventListener('pointerup', () => { dragging = false; });
+  canvas.addEventListener('wheel', e => { e.preventDefault(); fov = Math.max(35, Math.min(125, fov + e.deltaY * 0.05)); }, { passive:false });
+  canvas.addEventListener('touchmove', e => {
+    if (e.touches.length === 2) {
+      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      if (pinchD) fov = Math.max(35, Math.min(125, fov - (d - pinchD) * 0.15));
+      pinchD = d;
+    }
+  }, { passive:true });
+  canvas.addEventListener('touchend', () => { pinchD = 0; });
+
+  wrap.querySelector('.autoBtn').onclick = () => { autoRot = !autoRot; };
+  wrap.querySelector('.fsBtn').onclick = () => { if (!document.fullscreenElement) wrap.requestFullscreen?.(); else document.exitFullscreen?.(); };
+
+  function draw() {
+    if (!document.body.contains(wrap)) return;
+    const w = wrap.clientWidth, h = wrap.clientHeight;
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); }
+    if (ready) {
+      if (autoRot && !dragging) yaw += 0.0022;
+      gl.uniform1f(gl.getUniformLocation(prog, 'yaw'), yaw);
+      gl.uniform1f(gl.getUniformLocation(prog, 'pitch'), pitch);
+      gl.uniform1f(gl.getUniformLocation(prog, 'fov'), fov);
+      gl.uniform1f(gl.getUniformLocation(prog, 'aspect'), w / Math.max(1, h));
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+}
+
+function showResult(blobUrl, jobId, jobSecret) {
+  const viewerBox = document.createElement('div');
+  const actions = document.createElement('div');
+  actions.className = 'row';
+  const shareUrl = location.origin + '/?view=' + encodeURIComponent(jobId) + '&k=' + encodeURIComponent(jobSecret);
+  actions.innerHTML = '<a class="dl" download="panorama.jpg" href="' + blobUrl + '">Download panorama</a>' +
+    '<button type="button" class="ghost" id="shareBtn">Copy temporary view link</button>';
+  const note = document.createElement('p');
+  note.className = 'small';
+  note.textContent = 'Temporary view only – not stored permanently; auto-deleted from the server shortly after download.';
+  $('out').innerHTML = '';
+  $('out').appendChild(viewerBox);
+  $('out').appendChild(actions);
+  $('out').appendChild(note);
+  mount360Viewer(viewerBox, blobUrl);
+  $('shareBtn').onclick = async () => {
+    try { await navigator.clipboard.writeText(shareUrl); $('shareBtn').textContent = 'Link copied!'; }
+    catch (e) { prompt('Copy temporary 360° view link:', shareUrl); }
+  };
+}
+
+// Check if opened with ?view=<id>&k=<secret> to view someone else's temporary 360° result
+(async function checkSharedView() {
+  const sp = new URLSearchParams(location.search);
+  const vid = sp.get('view'), vk = sp.get('k');
+  if (!vid || !vk) return;
+  $('uploadCard').style.display = 'none';
+  $('status').style.display = 'block';
+  $('msg').textContent = 'Loading 360° panorama…';
+  try {
+    const rr = await fetch('/api/jobs/' + encodeURIComponent(vid) + '/result', { headers: { 'x-job-secret': vk } });
+    if (!rr.ok) throw new Error('Panorama expired or not found');
+    const url = URL.createObjectURL(await rr.blob());
+    $('bar').style.width = '100%';
+    $('msg').textContent = '360° Panorama (temporary view)';
+    $('msg').className = 'msg ok';
+    showResult(url, vid, vk);
+  } catch (e) {
+    $('msg').textContent = e.message; $('msg').className = 'msg err';
+  }
+})();
 
 $('cancel').onclick = async () => {
   aborted = true;
@@ -125,14 +251,41 @@ $('go').onclick = async () => {
     job = await r.json();
     const sh = { 'x-job-secret': job.secret };
 
+    const names = files.map((f, i) => String(i).padStart(3,'0') + '_' + f.name.replace(/[^A-Za-z0-9._-]/g,'_').slice(0,60));
+    const allNames = [...names, 'sweep_metadata.json'];
+    let putUrls = null, already = new Set();
+    if (job.storage === 's3') {
+      const ur = await fetch('/api/jobs/' + job.id + '/upload-urls', {
+        method:'POST', headers: Object.assign({'Content-Type':'application/json'}, sh), body: JSON.stringify({ names: allNames })
+      });
+      if (ur.ok) { const ud = await ur.json(); putUrls = ud.urls; (ud.uploadedFiles || []).forEach(n => already.add(n)); }
+    }
+
     for (let i = 0; i < files.length; i++) {
-      const name = String(i).padStart(3,'0') + '_' + files[i].name.replace(/[^A-Za-z0-9._-]/g,'_').slice(0,60);
+      const name = names[i];
+      if (already.has(name)) continue;
       $('msg').textContent = 'Uploading photo ' + (i + 1) + ' of ' + files.length;
       $('bar').style.width = (i / files.length * 40) + '%';
-      await put('/api/jobs/' + job.id + '/files/' + encodeURIComponent(name), sh, files[i]);
+      if (putUrls && putUrls[name]) {
+        await put(putUrls[name], {}, files[i]);
+        await fetch('/api/jobs/' + job.id + '/files/' + encodeURIComponent(name) + '/confirm', { method:'POST', headers: sh });
+      } else {
+        await put('/api/jobs/' + job.id + '/files/' + encodeURIComponent(name), sh, files[i]);
+      }
     }
-    await put('/api/jobs/' + job.id + '/files/sweep_metadata.json', sh, metaFile);
-    r = await fetch('/api/jobs/' + job.id + '/submit', { method:'POST', headers: sh });
+    if (!already.has('sweep_metadata.json')) {
+      if (putUrls && putUrls['sweep_metadata.json']) {
+        await put(putUrls['sweep_metadata.json'], {}, metaFile);
+        await fetch('/api/jobs/' + job.id + '/files/sweep_metadata.json/confirm', { method:'POST', headers: sh });
+      } else {
+        await put('/api/jobs/' + job.id + '/files/sweep_metadata.json', sh, metaFile);
+      }
+    }
+
+    r = await fetch('/api/jobs/' + job.id + '/submit', {
+      method:'POST', headers: Object.assign({'Content-Type':'application/json'}, sh),
+      body: JSON.stringify({ files: allNames })
+    });
     if (!r.ok) await fail(r, 'submit failed');
 
     for (;;) {
@@ -141,15 +294,16 @@ $('go').onclick = async () => {
       const rs = await fetch('/api/jobs/' + job.id, { headers: sh });
       if (!rs.ok) await fail(rs, 'job lost');
       const s = await rs.json();
-      if (s.state === 'queued') { $('msg').textContent = s.queuePosition > 1 ? 'In line – ' + (s.queuePosition - 1) + ' ahead of you' : 'Next up…'; $('bar').style.width = '40%'; }
-      else if (s.state === 'processing') { $('msg').textContent = 'Stitching… ' + s.progress + '%'; $('bar').style.width = (40 + s.progress * 0.6) + '%'; }
+      const eta = s.etaText ? ' • ' + s.etaText : '';
+      if (s.state === 'queued') { $('msg').textContent = (s.queuePosition > 1 ? 'In line – ' + (s.queuePosition - 1) + ' ahead of you' : 'Next up…') + eta; $('bar').style.width = '40%'; }
+      else if (s.state === 'processing') { $('msg').textContent = 'Stitching… ' + s.progress + '%' + eta; $('bar').style.width = (40 + s.progress * 0.6) + '%'; }
       else if (s.state === 'failed') throw new Error(s.error || 'Stitching failed');
       else if (s.state === 'done') {
         $('bar').style.width = '100%'; $('msg').textContent = 'Your panorama is ready'; $('msg').className = 'msg ok';
         const rr = await fetch('/api/jobs/' + job.id + '/result', { headers: sh });
         if (!rr.ok) await fail(rr, 'download failed');
         const url = URL.createObjectURL(await rr.blob());
-        $('out').innerHTML = '<img class="res" src="' + url + '" alt="Panorama"><a class="dl" download="panorama.jpg" href="' + url + '">Download panorama</a><p class="small">Saved only on your device – it will be erased from the server in a few minutes.</p>';
+        showResult(url, job.id, job.secret);
         job = null; break;
       }
     }
