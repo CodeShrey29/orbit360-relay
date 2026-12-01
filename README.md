@@ -24,7 +24,7 @@ Photos are deleted when the panorama is uploaded; the panorama is deleted `KEEP_
 everything expires after `TTL_HOURS` (12). Job IDs and secrets are random. Note: Render itself keeps its own platform logs.
 
 ## Settings (env)
-STITCHER_TOKEN (required), SENDER_KEY, MAX_FILE_MB=40, MAX_FILES=400, MAX_QUEUE=50, TTL_HOURS=12, LEASE_MIN=10,
+STITCHER_TOKEN (required), SENDER_KEY, MAX_FILE_MB=300, MAX_FILES=400, MAX_QUEUE=50, TTL_HOURS=12, LEASE_MIN=10,
 RATE_PER_MIN=30, KEEP_AFTER_DOWNLOAD_MIN=10, UPLOAD_STALE_MIN=90.
 
 ## API additions in v2
@@ -36,3 +36,8 @@ Run `node test.js` to self-test.
 - The relay stores the panorama's size + SHA-256 and returns them as `resultBytes` / `resultSha256` in job status.
 - `GET /api/jobs/:id/result` supports HTTP `Range` (resume).
 - Clients that send `x-client-acks: 1` get the result kept until they call `POST /api/jobs/:id/ack` (then it is deleted after KEEP_AFTER_DOWNLOAD_MIN). Older clients: timer starts when a download completes.
+
+## v5
+- Default per-frame upload limit raised from 40 MB to 300 MB (`MAX_FILE_MB`), so full-sensor (up to ~50 MP) q100 shots are accepted. A shot over the limit would otherwise be rejected with HTTP 413.
+- Nothing else changed. The relay never resizes or re-encodes frames or the finished panorama.
+- Large sweeps can be several GB: use a Render plan with enough disk and set `DATA_DIR` to a persistent disk.
