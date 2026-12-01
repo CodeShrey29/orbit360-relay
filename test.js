@@ -107,6 +107,80 @@ const server = require('./server');
   assert.equal((await fetch(base + '/api/jobs/' + job.id + '/ack', { method: 'POST', headers: { 'x-job-secret': 'bad' } })).status, 404);
   console.log('v4 checks passed');
 
+  // ---- v6: app update endpoint + APK hosting ----
+  const fsx = require('fs');
+  fsx.mkdirSync(process.env.DATA_DIR + '/apk', { recursive: true });
+  fsx.writeFileSync(process.env.DATA_DIR + '/apk/Orbit360-Client-99.apk', Buffer.from('APKDATA'));
+  fsx.writeFileSync(process.env.DATA_DIR + '/updates.json', JSON.stringify({
+    client: { versionCode: 99, versionName: '99.0', apkFile: 'Orbit360-Client-99.apk', notes: 'n' },
+    stitcher: { versionCode: 7, versionName: '7', apkUrl: 'https://example.com/s.apk', sha256: 'AB' },
+  }));
+  const up = await j(await fetch(base + '/api/update'));
+  assert.equal(up.client.versionCode, 99);
+  assert.equal(up.client.apkUrl, base.replace('http:', 'https:') + '/apk/Orbit360-Client-99.apk');
+  assert.equal(up.client.sha256, require('crypto').createHash('sha256').update('APKDATA').digest('hex'));
+  assert.equal(up.stitcher.apkUrl, 'https://example.com/s.apk'); assert.equal(up.stitcher.sha256, 'ab');
+  const apkRes = await fetch(base + '/apk/Orbit360-Client-99.apk', { headers: { range: 'bytes=3-' } });
+  assert.equal(apkRes.status, 206); assert.equal(await apkRes.text(), 'DATA');
+  assert.equal((await fetch(base + '/apk/..%2Fserver.js')).status, 404);
+  assert.equal((await fetch(base + '/apk/nothere.apk')).status, 404);
+  console.log('v6 update checks passed');
+
+  // ---- v7: owner admin API ----
+  const A = (sub, init = {}) => fetch(base + '/api/stitcher/admin/' + sub, { ...init, headers: { ...W, ...(init.headers || {}) } });
+  assert.equal((await fetch(base + '/api/stitcher/admin/overview')).status, 401);
+  let ov = await j(await A('overview'));
+  assert.equal(ov.version, 7); assert.ok(Array.isArray(ov.jobs)); assert.ok(!JSON.stringify(ov).includes('"secret"'), 'no job secrets leak');
+  assert.equal(ov.config.acceptJobs, true);
+
+  // pause intake
+  let cfg = await j(await A('config', { method: 'POST', body: JSON.stringify({ acceptJobs: false, maxQueue: 9999, senderKey: 'new' }) }));
+  assert.equal(cfg.acceptJobs, false); assert.equal(cfg.maxQueue, 500); assert.equal(cfg.senderKey, 'new');
+  assert.equal((await fetch(base + '/api/jobs', { method: 'POST', headers: { 'x-sender-key': 'new' }, body: '{}' })).status, 503);
+  assert.equal((await fetch(base + '/api/jobs', { method: 'POST', headers: S, body: '{}' })).status, 401);   // old key dead
+  cfg = await j(await A('config', { method: 'POST', body: JSON.stringify({ acceptJobs: true, senderKey: 'sk', maxQueue: 50 }) }));
+  assert.equal(JSON.parse(fsx.readFileSync(process.env.DATA_DIR + '/config.json', 'utf8')).senderKey, 'sk');
+
+  // job control: failed job -> requeue -> cancel; purge
+  job = await j(await fetch(base + '/api/jobs', { method: 'POST', headers: S, body: '{}' }));
+  const H5 = { 'x-job-secret': job.secret };
+  await fetch(base + '/api/jobs/' + job.id + '/files/a.jpg', { method: 'PUT', headers: H5, body: 'x' });
+  await fetch(base + '/api/jobs/' + job.id + '/submit', { method: 'POST', headers: H5 });
+  await fetch(base + '/api/stitcher/next', { headers: W });
+  await fetch(base + '/api/stitcher/jobs/' + job.id + '/fail', { method: 'POST', headers: W, body: '{"error":"boom"}' });
+  ov = await j(await A('overview'));
+  assert.equal(ov.jobs.find((x) => x.id === job.id).state, 'failed');
+  assert.equal((await A('jobs/' + job.id + '/requeue', { method: 'POST' })).status, 200);
+  assert.equal((await j(await fetch(base + '/api/jobs/' + job.id, { headers: H5 }))).state, 'queued');
+  assert.equal((await A('jobs/' + job.id + '/cancel', { method: 'POST' })).status, 200);
+  assert.equal((await fetch(base + '/api/jobs/' + job.id, { headers: H5 })).status, 404);
+  assert.equal((await A('jobs/deadbeef/cancel', { method: 'POST' })).status, 404);
+  assert.equal((await A('purge', { method: 'POST', body: '{"scope":"nope"}' })).status, 400);
+  const pg = await j(await A('purge', { method: 'POST', body: '{"scope":"done"}' }));
+  assert.ok(pg.removed >= 1);
+
+  // APK upload + publish
+  const good = Buffer.from('NEWAPK');
+  const apkSha7 = require('crypto').createHash('sha256').update(good).digest('hex');
+  assert.equal((await A('apk/bad.txt', { method: 'PUT', body: good })).status, 404);
+  assert.equal((await A('apk/Orbit360-Stitcher-9.apk', { method: 'PUT', headers: { 'x-content-sha256': 'f'.repeat(64) }, body: good })).status, 422);
+  const upl = await j(await A('apk/Orbit360-Stitcher-9.apk', { method: 'PUT', headers: { 'x-content-sha256': apkSha7 }, body: good }));
+  assert.equal(upl.sha256, apkSha7); assert.equal(upl.bytes, 6);
+  assert.equal((await A('updates', { method: 'POST', body: JSON.stringify({ stitcher: { apkFile: 'missing.apk' } }) })).status, 400);
+  assert.equal((await A('updates', { method: 'POST', body: JSON.stringify({ stitcher: { apkUrl: 'ftp://x' } }) })).status, 400);
+  const pub = await j(await A('updates', { method: 'POST', body: JSON.stringify({ stitcher: { versionCode: 9, versionName: '9.0', apkFile: 'Orbit360-Stitcher-9.apk', apkUrl: '', notes: 'hi' } }) }));
+  assert.equal(pub.effective.stitcher.versionCode, 9); assert.equal(pub.effective.stitcher.sha256, apkSha7);
+  assert.equal(pub.effective.client.versionCode, 99, 'untouched app keeps its entry');
+  const pubUp = await j(await fetch(base + '/api/update'));
+  assert.equal(pubUp.stitcher.apkUrl.endsWith('/apk/Orbit360-Stitcher-9.apk'), true);
+  assert.equal((await A('apk/Orbit360-Stitcher-9.apk', { method: 'DELETE' })).status, 200);
+  assert.equal((await fetch(base + '/apk/Orbit360-Stitcher-9.apk')).status, 404);
+  console.log('v7 admin checks passed');
+
+  // bad-token brute force gets throttled
+  let last = 0; for (let i = 0; i < 20; i++) last = (await fetch(base + '/api/stitcher/stats', { headers: { Authorization: 'Bearer nope' } })).status;
+  assert.equal(last, 429);
+
   console.log('ALL TESTS PASSED');
   process.exit(0);
 })().catch((e) => { console.error('FAIL', e); process.exit(1); });

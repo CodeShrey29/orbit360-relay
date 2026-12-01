@@ -1,5 +1,6 @@
 'use strict';
-// Orbit360 Relay v3 - zero dependencies (Node 18+).
+// Orbit360 Relay v7 - zero dependencies (Node 18+).
+// v7: owner admin API (/api/stitcher/admin/*) for the Stitcher dashboard: live overview, job control, runtime settings, APK publishing.
 // Features:
 // - Optional Cloudflare R2 / Backblaze B2 (S3-compatible) direct presigned URLs so big files bypass Render disk/bandwidth.
 // - Resumable uploads (GET /api/jobs/:id includes uploadedFiles).
@@ -15,15 +16,15 @@ const crypto = require('crypto');
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
 const STITCHER_TOKEN = process.env.STITCHER_TOKEN || '';       // REQUIRED: secret for your Stitcher phone
-const SENDER_KEY = process.env.SENDER_KEY || '';               // optional: if set, senders must send x-sender-key
-const MAX_FILE_MB = parseInt(process.env.MAX_FILE_MB || '300', 10);
-const MAX_FILES = parseInt(process.env.MAX_FILES || '400', 10);
-const KEEP_AFTER_DOWNLOAD_MIN = parseInt(process.env.KEEP_AFTER_DOWNLOAD_MIN || '10', 10);
+let SENDER_KEY = process.env.SENDER_KEY || '';               // optional: if set, senders must send x-sender-key
+let MAX_FILE_MB = parseInt(process.env.MAX_FILE_MB || '300', 10);
+let MAX_FILES = parseInt(process.env.MAX_FILES || '400', 10);
+let KEEP_AFTER_DOWNLOAD_MIN = parseInt(process.env.KEEP_AFTER_DOWNLOAD_MIN || '10', 10);
 const UPLOAD_STALE_MIN = parseInt(process.env.UPLOAD_STALE_MIN || '90', 10);
-const MAX_QUEUE = parseInt(process.env.MAX_QUEUE || '50', 10);
-const TTL_HOURS = parseInt(process.env.TTL_HOURS || '12', 10);
-const LEASE_MIN = parseInt(process.env.LEASE_MIN || '10', 10);
-const RATE_PER_MIN = parseInt(process.env.RATE_PER_MIN || '30', 10);
+let MAX_QUEUE = parseInt(process.env.MAX_QUEUE || '50', 10);
+let TTL_HOURS = parseInt(process.env.TTL_HOURS || '12', 10);
+let LEASE_MIN = parseInt(process.env.LEASE_MIN || '10', 10);
+let RATE_PER_MIN = parseInt(process.env.RATE_PER_MIN || '30', 10);
 
 // Optional S3-compatible object storage (Cloudflare R2 / Backblaze B2)
 const S3_ENDPOINT = (process.env.S3_ENDPOINT || '').trim().replace(/\/+$/, '');
@@ -38,6 +39,32 @@ if (!STITCHER_TOKEN) {
   process.exit(1);
 }
 fs.mkdirSync(DATA, { recursive: true });
+
+// ---------- Owner-adjustable settings (persist in DATA/config.json; env vars are the defaults) ----------
+let ACCEPT_JOBS = true;
+const CONFIG_FILE = path.join(DATA, 'config.json');
+const NUM_LIMITS = {            // key -> [min, max]
+  maxQueue: [1, 500], maxFileMB: [1, 2000], maxFiles: [1, 2000],
+  ttlHours: [1, 168], keepAfterDownloadMin: [1, 1440], leaseMin: [2, 240], ratePerMin: [1, 600],
+};
+function getConfig() {
+  return { acceptJobs: ACCEPT_JOBS, senderKey: SENDER_KEY, maxQueue: MAX_QUEUE, maxFileMB: MAX_FILE_MB, maxFiles: MAX_FILES,
+    ttlHours: TTL_HOURS, keepAfterDownloadMin: KEEP_AFTER_DOWNLOAD_MIN, leaseMin: LEASE_MIN, ratePerMin: RATE_PER_MIN };
+}
+function applyConfig(c) {
+  if (typeof c.acceptJobs === 'boolean') ACCEPT_JOBS = c.acceptJobs;
+  if (typeof c.senderKey === 'string') SENDER_KEY = c.senderKey.trim().slice(0, 120);
+  for (const [k, [lo, hi]] of Object.entries(NUM_LIMITS)) {
+    const n = parseInt(c[k], 10);
+    if (!Number.isFinite(n)) continue;
+    const v = Math.max(lo, Math.min(hi, n));
+    if (k === 'maxQueue') MAX_QUEUE = v; else if (k === 'maxFileMB') MAX_FILE_MB = v; else if (k === 'maxFiles') MAX_FILES = v;
+    else if (k === 'ttlHours') TTL_HOURS = v; else if (k === 'keepAfterDownloadMin') KEEP_AFTER_DOWNLOAD_MIN = v;
+    else if (k === 'leaseMin') LEASE_MIN = v; else if (k === 'ratePerMin') RATE_PER_MIN = v;
+  }
+}
+function loadConfig() { try { applyConfig(JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'))); } catch (_) { /* defaults */ } }
+function saveConfig() { fs.writeFileSync(CONFIG_FILE, JSON.stringify(getConfig())); }
 
 // ---------- Zero-dependency AWS SigV4 Presigner & S3 helper (for R2 / Backblaze B2) ----------
 const sha256Hex = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -133,7 +160,7 @@ function formatEtaText(sec) {
 
 function loadJobs() {
   for (const id of fs.readdirSync(DATA)) {
-    if (id === 'stats.json') continue;
+    if (id === 'stats.json' || id === 'config.json' || id === 'updates.json' || id === 'apk') continue;
     try {
       const j = JSON.parse(fs.readFileSync(path.join(DATA, id, 'job.json'), 'utf8'));
       if (j.state === 'processing') j.state = 'queued';
@@ -284,6 +311,217 @@ const publicView = (j) => {
   return out;
 };
 
+
+// ---------- App updates: "Check for update" in the Client and Stitcher apps ----------
+// Edit updates.json (in DATA_DIR, which survives redeploys, or public/updates.json) whenever you publish a new APK.
+// Either give a full "apkUrl" (e.g. a GitHub release asset) or drop the APK into DATA_DIR/apk (or public/apk) and set
+// "apkFile": the relay then serves it (with resume support) and fills in the SHA-256 for you.
+const UPDATE_FILES = [path.join(DATA, 'updates.json'), path.join(__dirname, 'public', 'updates.json')];
+const APK_DIRS = [path.join(DATA, 'apk'), path.join(__dirname, 'public', 'apk')];
+const shaCache = new Map();   // file -> { mtimeMs, size, sha }
+function findApk(name) {
+  if (!/^[A-Za-z0-9._-]+\.apk$/.test(name || '')) return null;
+  for (const d of APK_DIRS) { const f = path.join(d, name); if (fs.existsSync(f)) return f; }
+  return null;
+}
+function apkSha(file) {
+  const st = fs.statSync(file); const c = shaCache.get(file);
+  if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.sha;
+  const sha = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  shaCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, sha });
+  return sha;
+}
+function updateInfo(req) {
+  let raw = {};
+  for (const f of UPDATE_FILES) { try { raw = JSON.parse(fs.readFileSync(f, 'utf8')); break; } catch (_) { /* next */ } }
+  const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+  const origin = `${proto}://${req.headers.host}`;
+  const out = {};
+  for (const app of ['client', 'stitcher']) {
+    const r = raw[app] || {};
+    const e = {
+      versionCode: parseInt(r.versionCode, 10) || 0,
+      versionName: String(r.versionName || ''),
+      apkUrl: String(r.apkUrl || ''),
+      sha256: String(r.sha256 || '').toLowerCase(),
+      notes: String(r.notes || '').slice(0, 600),
+    };
+    if (!e.apkUrl && r.apkFile) {
+      const f = findApk(String(r.apkFile));
+      if (f) { e.apkUrl = `${origin}/apk/${encodeURIComponent(String(r.apkFile))}`; if (!e.sha256) e.sha256 = apkSha(f); }
+    }
+    if (e.apkUrl.startsWith('/')) e.apkUrl = origin + e.apkUrl;
+    if (!/^https?:\/\//.test(e.apkUrl)) e.apkUrl = '';
+    out[app] = e;
+  }
+  return out;
+}
+
+
+// ---------- Owner admin API (token-protected, used by the Stitcher app's Owner Dashboard) ----------
+const authFails = new Map();
+const APK_RE = /^[A-Za-z0-9._-]{1,80}\.apk$/;
+let diskCache = { at: 0, jobsBytes: 0, apkBytes: 0 };
+function dirBytes(d) {
+  let n = 0;
+  try {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const f = path.join(d, e.name);
+      if (e.isDirectory()) n += dirBytes(f); else { try { n += fs.statSync(f).size; } catch (_) {} }
+    }
+  } catch (_) {}
+  return n;
+}
+function diskUsage() {
+  if (Date.now() - diskCache.at < 15000) return diskCache;
+  let jobsBytes = 0;
+  for (const j of jobs.values()) jobsBytes += dirBytes(dir(j.id));
+  diskCache = { at: Date.now(), jobsBytes, apkBytes: dirBytes(path.join(DATA, 'apk')) };
+  return diskCache;
+}
+function listApks() {
+  const out = [];
+  for (const d of APK_DIRS) {
+    try {
+      for (const n of fs.readdirSync(d)) {
+        if (!APK_RE.test(n) || out.some((x) => x.name === n)) continue;
+        const st = fs.statSync(path.join(d, n));
+        out.push({ name: n, bytes: st.size, modified: st.mtimeMs, sha256: apkSha(path.join(d, n)), inData: d === APK_DIRS[0] });
+      }
+    } catch (_) { /* dir missing */ }
+  }
+  return out.sort((a, b) => b.modified - a.modified);
+}
+function readRawUpdates() {
+  for (const f of UPDATE_FILES) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_) { /* next */ } }
+  return {};
+}
+function dropJob(j) {
+  jobs.delete(j.id); s3CleanupJob(j);
+  fs.rm(dir(j.id), { recursive: true, force: true }, () => {});
+  diskCache.at = 0;
+}
+function adminJobView(j) {
+  const now = Date.now();
+  return {
+    id: j.id, state: j.state, progress: j.progress || 0, files: (j.files || []).length, error: j.error || null,
+    ageSec: Math.round((now - j.createdAt) / 1000),
+    waitSec: j.state === 'queued' && j.submittedAt ? Math.round((now - j.submittedAt) / 1000) : 0,
+    runSec: j.state === 'processing' && j.startedAt ? Math.round((now - j.startedAt) / 1000) : 0,
+    beatSec: j.state === 'processing' ? Math.round((now - (j.lastBeat || now)) / 1000) : 0,
+    resultBytes: j.resultBytes || 0, downloaded: !!j.downloadedAt,
+    kind: String((j.options && (j.options.type || j.options.kind || j.options.job)) || 'stitch').slice(0, 20),
+    storage: j.storage || 'local',
+  };
+}
+async function adminRoute(req, res, p, url) {
+  const sub = p.slice('/api/stitcher/admin/'.length);
+  let m;
+  if (req.method === 'GET' && sub === 'overview') {
+    const c = { queued: 0, processing: 0, done: 0, failed: 0, uploading: 0 };
+    for (const j of jobs.values()) c[j.state] = (c[j.state] || 0) + 1;
+    const d = diskUsage();
+    const list = [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(adminJobView);
+    const mem = process.memoryUsage();
+    return send(res, 200, {
+      version: 7, serverTime: Date.now(), counts: c, totalStitched, avgJobSec: avgStitchSec(),
+      storage: S3_ENABLED ? 's3' : 'local', uptimeSec: Math.round(process.uptime()),
+      config: getConfig(), disk: { jobsBytes: d.jobsBytes, apkBytes: d.apkBytes },
+      memory: { rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576) },
+      jobs: list, apks: listApks(), updates: { raw: readRawUpdates() },
+    });
+  }
+  if (sub === 'config') {
+    if (req.method === 'GET') return send(res, 200, getConfig());
+    if (req.method === 'POST') {
+      const b = await readJson(req);
+      applyConfig(b); saveConfig();
+      return send(res, 200, getConfig());
+    }
+  }
+  if (req.method === 'POST' && (m = sub.match(/^jobs\/([a-f0-9]+)\/(cancel|requeue)$/))) {
+    const j = jobs.get(m[1]); if (!j) return send(res, 404, { error: 'no such job' });
+    if (m[2] === 'cancel') { dropJob(j); return send(res, 200, { ok: true }); }
+    if (!['failed', 'processing'].includes(j.state) || !fs.existsSync(path.join(dir(j.id), 'in')) || !(j.files || []).length)
+      return send(res, 409, { error: 'cannot requeue: inputs are gone or job is not failed/running' });
+    j.state = 'queued'; j.error = null; j.progress = 0; j.submittedAt = Date.now(); save(j);
+    return send(res, 200, { ok: true });
+  }
+  if (req.method === 'POST' && sub === 'purge') {
+    const b = await readJson(req).catch(() => ({}));
+    const scope = String(b.scope || '');
+    const now = Date.now(); let n = 0;
+    for (const j of [...jobs.values()]) {
+      const hit = scope === 'all' ? true
+        : scope === 'failed' ? j.state === 'failed'
+        : scope === 'done' ? j.state === 'done'
+        : scope === 'uploading' ? j.state === 'uploading'
+        : scope === 'queued' ? j.state === 'queued'
+        : scope === 'stuck' ? (j.state === 'processing' && now - (j.lastBeat || 0) > 3 * 60000)
+        : false;
+      if (hit) { dropJob(j); n++; }
+    }
+    if (!['all', 'failed', 'done', 'uploading', 'queued', 'stuck'].includes(scope)) return send(res, 400, { error: 'bad scope' });
+    return send(res, 200, { ok: true, removed: n });
+  }
+  if (req.method === 'GET' && sub === 'apks') return send(res, 200, { apks: listApks() });
+  if ((m = sub.match(/^apk\/([A-Za-z0-9._-]+\.apk)$/)) && APK_RE.test(m[1])) {
+    const apkDir = APK_DIRS[0]; const dest = path.join(apkDir, m[1]);
+    if (req.method === 'PUT') {
+      fs.mkdirSync(apkDir, { recursive: true });
+      let info;
+      try { info = await saveStream(req, dest, 600 * 1024 * 1024, req.headers['x-content-sha256']); }
+      catch (e) { return send(res, e.code === 'BAD_HASH' ? 422 : 500, { error: e.message }); }
+      diskCache.at = 0;
+      return send(res, 200, { ok: true, name: m[1], bytes: info.bytes, sha256: info.sha256 });
+    }
+    if (req.method === 'DELETE') {
+      if (!fs.existsSync(dest)) return send(res, 404, { error: 'not found (only uploaded APKs can be deleted)' });
+      fs.unlinkSync(dest); shaCache.delete(dest); diskCache.at = 0;
+      return send(res, 200, { ok: true });
+    }
+  }
+  if (sub === 'updates') {
+    if (req.method === 'GET') return send(res, 200, { raw: readRawUpdates(), effective: updateInfo(req), apks: listApks() });
+    if (req.method === 'POST') {
+      const b = await readJson(req, 128 * 1024);
+      const cur = readRawUpdates();
+      for (const app of ['client', 'stitcher']) {
+        if (!b[app] || typeof b[app] !== 'object') continue;
+        const i = b[app], o = Object.assign({}, cur[app] || {});
+        if (i.versionCode !== undefined) {
+          const n = parseInt(i.versionCode, 10);
+          if (!Number.isFinite(n) || n < 0 || n > 2000000000) return send(res, 400, { error: app + ': bad versionCode' });
+          o.versionCode = n;
+        }
+        if (i.versionName !== undefined) o.versionName = String(i.versionName).slice(0, 40);
+        if (i.notes !== undefined) o.notes = String(i.notes).slice(0, 600);
+        if (i.sha256 !== undefined) {
+          const h = String(i.sha256).trim().toLowerCase();
+          if (h && !/^[a-f0-9]{64}$/.test(h)) return send(res, 400, { error: app + ': sha256 must be 64 hex characters' });
+          o.sha256 = h;
+        }
+        if (i.apkUrl !== undefined) {
+          const u = String(i.apkUrl).trim();
+          if (u && !/^https?:\/\//.test(u)) return send(res, 400, { error: app + ': apkUrl must start with http(s)://' });
+          o.apkUrl = u;
+        }
+        if (i.apkFile !== undefined) {
+          const f = String(i.apkFile).trim();
+          if (f && (!APK_RE.test(f) || !findApk(f))) return send(res, 400, { error: app + ': apk file not found on the relay: ' + f });
+          o.apkFile = f;
+        }
+        if ((i.apkFile !== undefined || i.apkUrl !== undefined) && i.sha256 === undefined) o.sha256 = '';   // a new file must not inherit the old checksum
+        cur[app] = o;
+      }
+      fs.writeFileSync(UPDATE_FILES[0] + '.tmp', JSON.stringify(cur, null, 2));
+      fs.renameSync(UPDATE_FILES[0] + '.tmp', UPDATE_FILES[0]);
+      return send(res, 200, { raw: cur, effective: updateInfo(req) });
+    }
+  }
+  return send(res, 404, { error: 'not found' });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
@@ -295,9 +533,15 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, version: 4, needsKey: !!SENDER_KEY, storage: S3_ENABLED ? 's3' : 'local', avgJobSec: avgStitchSec() });
 
     let m;
+    if (req.method === 'GET' && p === '/api/update') return send(res, 200, updateInfo(req));
+    if (req.method === 'GET' && (m = p.match(/^\/apk\/([A-Za-z0-9._-]+\.apk)$/))) {
+      const f = findApk(m[1]);
+      return f ? streamFile(req, res, f, 'application/vnd.android.package-archive', m[1]) : send(res, 404, { error: 'not found' });
+    }
     // ---------- sender side ----------
     if (req.method === 'POST' && p === '/api/jobs') {
       if (!senderAuthed(req)) return send(res, 401, { error: 'bad sender key' });
+      if (!ACCEPT_JOBS) return send(res, 503, { error: 'the stitching service is paused by its owner, try later' });
       if (limited(ipOf(req))) return send(res, 429, { error: 'slow down' });
       if ([...jobs.values()].filter((j) => j.state === 'queued' || j.state === 'processing').length >= MAX_QUEUE)
         return send(res, 503, { error: 'queue full, try later' });
@@ -425,7 +669,12 @@ const server = http.createServer(async (req, res) => {
 
     // ---------- stitcher side ----------
     if (p.startsWith('/api/stitcher/')) {
-      if (!stitcherAuthed(req)) return send(res, 401, { error: 'bad stitcher token' });
+      if (!stitcherAuthed(req)) {
+        const k = ipOf(req); const now = Date.now();
+        const arr = (authFails.get(k) || []).filter((t) => now - t < 60000); arr.push(now); authFails.set(k, arr);
+        return send(res, arr.length > 15 ? 429 : 401, { error: arr.length > 15 ? 'too many bad tokens, wait a minute' : 'bad stitcher token' });
+      }
+      if (p.startsWith('/api/stitcher/admin/')) return await adminRoute(req, res, p, url);
       if (req.method === 'GET' && p === '/api/stitcher/next') {
         const waitMs = Math.max(0, Math.min(30, parseInt(url.searchParams.get('wait') || '0', 10) || 0)) * 1000;
         const until = Date.now() + waitMs;
@@ -518,9 +767,11 @@ setInterval(() => {
     if (age > TTL_HOURS * 3600000) { jobs.delete(j.id); s3CleanupJob(j); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); }
   }
   for (const [ip, arr] of hits) if (!arr.some((t) => now - t < 60000)) hits.delete(ip);
+  for (const [ip, arr] of authFails) if (!arr.some((t) => now - t < 60000)) authFails.delete(ip);
 }, 30000).unref();
 
 loadStats();
+loadConfig();
 loadJobs();
-if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v4 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
+if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v7 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
 module.exports = server;

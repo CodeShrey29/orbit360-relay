@@ -1,4 +1,4 @@
-# Orbit360 Relay v2
+# Orbit360 Relay v7 (CHANGES_v7.md: owner admin API; CHANGES_v6.md: update server)
 
     Client app / browser --HTTPS--> RELAY (Render) <--HTTPS long-poll-- your Stitcher phone (24/7)
 
@@ -41,3 +41,9 @@ Run `node test.js` to self-test.
 - Default per-frame upload limit raised from 40 MB to 300 MB (`MAX_FILE_MB`), so full-sensor (up to ~50 MP) q100 shots are accepted. A shot over the limit would otherwise be rejected with HTTP 413.
 - Nothing else changed. The relay never resizes or re-encodes frames or the finished panorama.
 - Large sweeps can be several GB: use a Render plan with enough disk and set `DATA_DIR` to a persistent disk.
+
+## v6
+Adds `GET /api/update` and `GET /apk/<file>` so the Client and Stitcher apps can check for and download updates. See CHANGES_v6.md.
+
+## v7
+Owner admin API for the Stitcher app's Owner Dashboard: live overview, job cancel/requeue/purge, runtime settings (pause intake, sender key, limits), APK upload and one-tap update publishing. See CHANGES_v7.md.

@@ -1,0 +1,18 @@
+{
+  "client": {
+    "versionCode": 16,
+    "versionName": "16.0",
+    "apkUrl": "",
+    "apkFile": "",
+    "sha256": "",
+    "notes": "HDR merge and sending now continue in the background; notifications; check for update."
+  },
+  "stitcher": {
+    "versionCode": 6,
+    "versionName": "2.4",
+    "apkUrl": "",
+    "apkFile": "",
+    "sha256": "",
+    "notes": "Owner dashboard for the relay owner; check for update; sturdier background service."
+  }
+}
