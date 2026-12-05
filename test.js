@@ -130,7 +130,7 @@ const server = require('./server');
   const A = (sub, init = {}) => fetch(base + '/api/stitcher/admin/' + sub, { ...init, headers: { ...W, ...(init.headers || {}) } });
   assert.equal((await fetch(base + '/api/stitcher/admin/overview')).status, 401);
   let ov = await j(await A('overview'));
-  assert.equal(ov.version, 8); assert.ok(Array.isArray(ov.jobs)); assert.ok(!JSON.stringify(ov).includes('"secret"'), 'no job secrets leak');
+  assert.equal(ov.version, 9); assert.ok(ov.dataStore && 'persistent' in ov.dataStore); assert.ok(Array.isArray(ov.jobs)); assert.ok(!JSON.stringify(ov).includes('"secret"'), 'no job secrets leak');
   assert.equal(ov.config.acceptJobs, true);
 
   // pause intake

@@ -472,6 +472,24 @@ async function shareRoute(req, res, p, url) {
 // ---------- Owner admin API (token-protected, used by the Stitcher app's Owner Dashboard) ----------
 const authFails = new Map();
 const APK_RE = /^[A-Za-z0-9._-]{1,80}\.apk$/;
+// v9: tells the owner dashboard whether DATA_DIR survives a restart. On Render without a disk, uploaded APKs and the
+// published update (updates.json) vanish at every restart/redeploy, and phones then silently see "no update".
+function storageInfo() {
+  let persistent = null;
+  try {
+    const real = fs.realpathSync(DATA);
+    let best = null;
+    for (const line of fs.readFileSync('/proc/mounts', 'utf8').split('\n')) {
+      const a = line.split(' ');
+      if (a.length < 3) continue;
+      const mp = a[1].replace(/\\040/g, ' ');
+      const inside = real === mp || real.startsWith(mp.endsWith('/') ? mp : mp + '/');
+      if (inside && (!best || mp.length > best.mp.length)) best = { mp, type: a[2] };
+    }
+    if (best) persistent = best.mp !== '/' && !['overlay', 'tmpfs', 'shm', 'aufs'].includes(best.type);
+  } catch (_) { /* not Linux: unknown */ }
+  return { dir: DATA, persistent };
+}
 let diskCache = { at: 0, jobsBytes: 0, apkBytes: 0 };
 function dirBytes(d) {
   let n = 0;
@@ -535,11 +553,11 @@ async function adminRoute(req, res, p, url) {
     const list = [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(adminJobView);
     const mem = process.memoryUsage();
     return send(res, 200, {
-      version: 8, serverTime: Date.now(), counts: c, totalStitched, avgJobSec: avgStitchSec(),
+      version: 9, serverTime: Date.now(), counts: c, totalStitched, avgJobSec: avgStitchSec(),
       storage: S3_ENABLED ? 's3' : 'local', uptimeSec: Math.round(process.uptime()),
       config: getConfig(), disk: { jobsBytes: d.jobsBytes, apkBytes: d.apkBytes },
       memory: { rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576) },
-      jobs: list, apks: listApks(), updates: { raw: readRawUpdates() },
+      jobs: list, apks: listApks(), updates: { raw: readRawUpdates() }, dataStore: storageInfo(),
       shares: { live: [...shares.values()].filter((x) => x.state === 'live').length, bytes: [...shares.values()].reduce((a, x) => a + (x.bytes || 0), 0) },
     });
   }
@@ -643,7 +661,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (p === '/' || p === '/index.html'))
       return send(res, 200, fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8'));
     if (req.method === 'GET' && p === '/health')
-      return send(res, 200, { ok: true, version: 8, needsKey: !!SENDER_KEY, storage: S3_ENABLED ? 's3' : 'local', avgJobSec: avgStitchSec() });
+      return send(res, 200, { ok: true, version: 9, needsKey: !!SENDER_KEY, storage: S3_ENABLED ? 's3' : 'local', avgJobSec: avgStitchSec() });
 
     let m;
     if (req.method === 'GET' && p === '/api/update') return send(res, 200, updateInfo(req));
@@ -892,5 +910,7 @@ loadStats();
 loadConfig();
 loadJobs();
 loadShares();
-if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v8 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
+server.requestTimeout = 30 * 60 * 1000;   // v9: default is 300 s, which cut off slow mobile uploads of big APKs
+server.headersTimeout = 65 * 1000;
+if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v9 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
 module.exports = server;

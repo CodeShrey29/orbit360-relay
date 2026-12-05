@@ -1,18 +1,18 @@
 {
   "client": {
-    "versionCode": 16,
-    "versionName": "16.0",
+    "versionCode": 25,
+    "versionName": "25.0",
     "apkUrl": "",
     "apkFile": "",
     "sha256": "",
-    "notes": "HDR merge and sending now continue in the background; notifications; check for update."
+    "notes": "Clearer update popup with download progress; update problems are now explained."
   },
   "stitcher": {
-    "versionCode": 6,
-    "versionName": "2.4",
+    "versionCode": 16,
+    "versionName": "3.4",
     "apkUrl": "",
     "apkFile": "",
     "sha256": "",
-    "notes": "Owner dashboard for the relay owner; check for update; sturdier background service."
+    "notes": "Clearer update popup; upload APK or the GitHub ZIP from the Owner Dashboard."
   }
 }
