@@ -1,4 +1,4 @@
-# Orbit360 Relay v7 (CHANGES_v7.md: owner admin API; CHANGES_v6.md: update server)
+# Orbit360 Relay v8 (CHANGES_v8.md: timed 360 share links; CHANGES_v7.md: owner admin API; CHANGES_v6.md: update server)
 
     Client app / browser --HTTPS--> RELAY (Render) <--HTTPS long-poll-- your Stitcher phone (24/7)
 
@@ -20,6 +20,7 @@ jobs in flight are lost on restart, and the service sleeps when idle (your Stitc
 
 ## Privacy
 No request logging, no IPs on disk (rate limiting uses salted hashes in RAM, reset on every restart), no labels or user IDs.
+Shared 360 links: one web-sized picture per link, deleted when the chosen time (5 min..24 h) ends or the sender stops it.
 Photos are deleted when the panorama is uploaded; the panorama is deleted `KEEP_AFTER_DOWNLOAD_MIN` (10) minutes after download;
 everything expires after `TTL_HOURS` (12). Job IDs and secrets are random. Note: Render itself keeps its own platform logs.
 
@@ -47,3 +48,6 @@ Adds `GET /api/update` and `GET /apk/<file>` so the Client and Stitcher apps can
 
 ## v7
 Owner admin API for the Stitcher app's Owner Dashboard: live overview, job cancel/requeue/purge, runtime settings (pause intake, sender key, limits), APK upload and one-tap update publishing. See CHANGES_v7.md.
+
+## v8
+Timed 360° share links: `https://<relay>/v/<id>` opens a browser viewer for 5 min to 24 h, then the picture is deleted. New env: `MAX_SHARES=40`, `MAX_SHARE_MB=60`. See CHANGES_v8.md.

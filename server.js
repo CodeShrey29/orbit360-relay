@@ -1,5 +1,6 @@
 'use strict';
-// Orbit360 Relay v7 - zero dependencies (Node 18+).
+// Orbit360 Relay v8 - zero dependencies (Node 18+).
+// v8: timed 360 share links (/v/<id>): a browser viewer, auto-deleted after 5 min .. 24 h, revocable by the sender.
 // v7: owner admin API (/api/stitcher/admin/*) for the Stitcher dashboard: live overview, job control, runtime settings, APK publishing.
 // Features:
 // - Optional Cloudflare R2 / Backblaze B2 (S3-compatible) direct presigned URLs so big files bypass Render disk/bandwidth.
@@ -25,6 +26,10 @@ let MAX_QUEUE = parseInt(process.env.MAX_QUEUE || '50', 10);
 let TTL_HOURS = parseInt(process.env.TTL_HOURS || '12', 10);
 let LEASE_MIN = parseInt(process.env.LEASE_MIN || '10', 10);
 let RATE_PER_MIN = parseInt(process.env.RATE_PER_MIN || '30', 10);
+let MAX_SHARES = parseInt(process.env.MAX_SHARES || '40', 10);          // 360 links alive at the same time
+let MAX_SHARE_MB = parseInt(process.env.MAX_SHARE_MB || '60', 10);      // size of one shared picture (the app sends a web-sized copy)
+const SHARE_TTLS_MIN = [5, 10, 30, 60, 180, 360, 480, 720, 1440];       // the only lifetimes a sender may pick (max 24 h)
+const SHARE_UPLOAD_MIN = 30;                                            // a link whose picture never arrived is dropped after this
 
 // Optional S3-compatible object storage (Cloudflare R2 / Backblaze B2)
 const S3_ENDPOINT = (process.env.S3_ENDPOINT || '').trim().replace(/\/+$/, '');
@@ -46,10 +51,12 @@ const CONFIG_FILE = path.join(DATA, 'config.json');
 const NUM_LIMITS = {            // key -> [min, max]
   maxQueue: [1, 500], maxFileMB: [1, 2000], maxFiles: [1, 2000],
   ttlHours: [1, 168], keepAfterDownloadMin: [1, 1440], leaseMin: [2, 240], ratePerMin: [1, 600],
+  maxShares: [1, 500], maxShareMB: [1, 300],
 };
 function getConfig() {
   return { acceptJobs: ACCEPT_JOBS, senderKey: SENDER_KEY, maxQueue: MAX_QUEUE, maxFileMB: MAX_FILE_MB, maxFiles: MAX_FILES,
-    ttlHours: TTL_HOURS, keepAfterDownloadMin: KEEP_AFTER_DOWNLOAD_MIN, leaseMin: LEASE_MIN, ratePerMin: RATE_PER_MIN };
+    ttlHours: TTL_HOURS, keepAfterDownloadMin: KEEP_AFTER_DOWNLOAD_MIN, leaseMin: LEASE_MIN, ratePerMin: RATE_PER_MIN,
+    maxShares: MAX_SHARES, maxShareMB: MAX_SHARE_MB };
 }
 function applyConfig(c) {
   if (typeof c.acceptJobs === 'boolean') ACCEPT_JOBS = c.acceptJobs;
@@ -61,6 +68,7 @@ function applyConfig(c) {
     if (k === 'maxQueue') MAX_QUEUE = v; else if (k === 'maxFileMB') MAX_FILE_MB = v; else if (k === 'maxFiles') MAX_FILES = v;
     else if (k === 'ttlHours') TTL_HOURS = v; else if (k === 'keepAfterDownloadMin') KEEP_AFTER_DOWNLOAD_MIN = v;
     else if (k === 'leaseMin') LEASE_MIN = v; else if (k === 'ratePerMin') RATE_PER_MIN = v;
+    else if (k === 'maxShares') MAX_SHARES = v; else if (k === 'maxShareMB') MAX_SHARE_MB = v;
   }
 }
 function loadConfig() { try { applyConfig(JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'))); } catch (_) { /* defaults */ } }
@@ -160,7 +168,7 @@ function formatEtaText(sec) {
 
 function loadJobs() {
   for (const id of fs.readdirSync(DATA)) {
-    if (id === 'stats.json' || id === 'config.json' || id === 'updates.json' || id === 'apk') continue;
+    if (id === 'stats.json' || id === 'config.json' || id === 'updates.json' || id === 'apk' || id === 'shares') continue;
     try {
       const j = JSON.parse(fs.readFileSync(path.join(DATA, id, 'job.json'), 'utf8'));
       if (j.state === 'processing') j.state = 'queued';
@@ -358,6 +366,109 @@ function updateInfo(req) {
 }
 
 
+// ---------- Timed 360 share links (v8) ----------
+// A sender (the Client app) creates a link, uploads ONE web-sized picture, and anyone with the link can look around in a browser
+// until it expires (5 min .. 24 h) or the sender stops it. The picture is deleted from disk at that moment. No accounts, no IPs
+// stored, no logs. The link id is 96 random bits, so it cannot be guessed.
+const SHARE_DIR = path.join(DATA, 'shares');
+const shares = new Map();   // id -> { id, secret, state:'uploading'|'live', ttlMin, createdAt, expiresAt, bytes, mime, hfov, vfov, title, views }
+fs.mkdirSync(SHARE_DIR, { recursive: true });
+const shareDir = (id) => path.join(SHARE_DIR, id);
+const shareImg = (id) => path.join(SHARE_DIR, id, 'image.bin');
+function saveShare(sh) { try { fs.writeFileSync(path.join(shareDir(sh.id), 'meta.json'), JSON.stringify(sh)); } catch (_) {} }
+function dropShare(sh) { shares.delete(sh.id); try { fs.rmSync(shareDir(sh.id), { recursive: true, force: true }); } catch (_) {} }   // synchronous: when this returns the picture is gone
+function loadShares() {
+  let names = []; try { names = fs.readdirSync(SHARE_DIR); } catch (_) {}
+  for (const id of names) {
+    try {
+      const sh = JSON.parse(fs.readFileSync(path.join(SHARE_DIR, id, 'meta.json'), 'utf8'));
+      if (sh.state !== 'live' || sh.expiresAt <= Date.now() || !fs.existsSync(shareImg(id))) { fs.rmSync(shareDir(id), { recursive: true, force: true }); continue; }
+      shares.set(id, sh);
+    } catch (_) { try { fs.rmSync(shareDir(id), { recursive: true, force: true }); } catch (_) {} }
+  }
+}
+function sweepShares(now) {
+  for (const sh of [...shares.values()]) {
+    if (sh.state === 'live' && now >= sh.expiresAt) dropShare(sh);
+    else if (sh.state === 'uploading' && now - sh.createdAt > SHARE_UPLOAD_MIN * 60000) dropShare(sh);
+  }
+}
+const shareFor = (req, id) => { const sh = shares.get(id); return sh && safeEq(req.headers['x-share-secret'] || '', sh.secret) ? sh : null; };
+const shareLive = (id) => { const sh = shares.get(id); return sh && sh.state === 'live' && sh.expiresAt > Date.now() ? sh : null; };
+function shareOrigin(req) { return `${String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim()}://${req.headers.host}`; }
+function shareView(sh, req) {
+  return { id: sh.id, state: sh.state, ttlMin: sh.ttlMin, expiresAt: sh.expiresAt || 0, secondsLeft: sh.expiresAt ? Math.max(0, Math.round((sh.expiresAt - Date.now()) / 1000)) : 0,
+    views: sh.views || 0, bytes: sh.bytes || 0, url: `${shareOrigin(req)}/v/${sh.id}` };
+}
+const PAGE_HEADERS = {
+  'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
+  'X-Robots-Tag': 'noindex, nofollow, noarchive',
+  'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+const GONE_HTML = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=robots content="noindex"><title>Link expired</title>
+<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c10;color:#e8eaed;font:16px system-ui,sans-serif;text-align:center;padding:24px">
+<div><div style="font-size:44px">⏱</div><h2 style="margin:.4em 0">This 360° link has expired</h2><p style="opacity:.7;max-width:30em">Shared views are deleted automatically when their time is up, or when the sender stops sharing. Ask the sender for a new link.</p></div>`;
+let viewerTpl = '';
+function viewerHtml(sh) {
+  if (!viewerTpl) viewerTpl = fs.readFileSync(path.join(__dirname, 'public', 'viewer.html'), 'utf8');
+  const cfg = JSON.stringify({ expiresAt: sh.expiresAt, hfov: sh.hfov, vfov: sh.vfov, title: sh.title, now: Date.now() }).replace(/</g, '\\u003c');
+  return viewerTpl.replace('/*__CFG__*/null', cfg);
+}
+async function shareRoute(req, res, p, url) {
+  let m;
+  if (req.method === 'POST' && p === '/api/shares') {
+    if (!senderAuthed(req)) return send(res, 401, { error: 'bad sender key' });
+    if (!ACCEPT_JOBS) return send(res, 503, { error: 'sharing is paused by the owner, try later' });
+    if (limited(ipOf(req))) return send(res, 429, { error: 'slow down' });
+    const b = await readJson(req).catch(() => ({}));
+    const ttlMin = parseInt(b.ttlMin, 10);
+    if (!SHARE_TTLS_MIN.includes(ttlMin)) return send(res, 400, { error: 'ttlMin must be one of ' + SHARE_TTLS_MIN.join(', ') });
+    if (shares.size >= MAX_SHARES) return send(res, 503, { error: 'too many shared links right now, try again in a few minutes' });
+    const num = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d; };
+    const id = rid(12), secret = rid(16);
+    fs.mkdirSync(shareDir(id), { recursive: true });
+    const sh = { id, secret, state: 'uploading', ttlMin, createdAt: Date.now(), expiresAt: 0, bytes: 0, mime: '', views: 0,
+      hfov: num(b.hfov, 30, 360, 360), vfov: num(b.vfov, 20, 180, 180), title: String(b.title || '').replace(/[\u0000-\u001f<>]/g, '').slice(0, 60) };
+    shares.set(id, sh); saveShare(sh);
+    return send(res, 201, { id, secret, maxMB: MAX_SHARE_MB, ttlMin, url: `${shareOrigin(req)}/v/${id}` });
+  }
+  if ((m = p.match(/^\/api\/shares\/([a-f0-9]+)\/image$/)) && req.method === 'PUT') {
+    const sh = shareFor(req, m[1]);
+    if (!sh) return send(res, 404, { error: 'no such share' });
+    if (sh.state !== 'uploading') return send(res, 409, { error: 'picture already uploaded' });
+    let info;
+    try { info = await saveStream(req, shareImg(sh.id), MAX_SHARE_MB * 1024 * 1024, req.headers['x-content-sha256']); }
+    catch (e) { return send(res, e.code === 'BAD_HASH' ? 422 : 413, { error: e.message }); }
+    const head = Buffer.alloc(12); const fd = fs.openSync(shareImg(sh.id), 'r'); fs.readSync(fd, head, 0, 12, 0); fs.closeSync(fd);
+    const mime = head[0] === 0xff && head[1] === 0xd8 ? 'image/jpeg' : head.slice(1, 4).toString() === 'PNG' ? 'image/png'
+      : head.slice(0, 4).toString() === 'RIFF' && head.slice(8, 12).toString() === 'WEBP' ? 'image/webp' : '';
+    if (!mime) { dropShare(sh); return send(res, 415, { error: 'only JPEG, PNG or WebP pictures can be shared' }); }
+    sh.mime = mime; sh.bytes = info.bytes; sh.state = 'live'; sh.expiresAt = Date.now() + sh.ttlMin * 60000;   // the clock starts when the picture is in
+    saveShare(sh);
+    return send(res, 200, shareView(sh, req));
+  }
+  if ((m = p.match(/^\/api\/shares\/([a-f0-9]+)$/))) {
+    const sh = shareFor(req, m[1]);
+    if (!sh) return send(res, 404, { error: 'no such share (expired or stopped)' });
+    if (req.method === 'GET') return send(res, 200, shareView(sh, req));
+    if (req.method === 'DELETE') { dropShare(sh); return send(res, 200, { ok: true }); }
+  }
+  // ----- the public viewer: whoever has the link
+  if (req.method === 'GET' && (m = p.match(/^\/v\/([a-f0-9]+)$/))) {
+    const sh = shareLive(m[1]);
+    if (!sh) { res.writeHead(404, PAGE_HEADERS); return res.end(GONE_HTML); }
+    sh.views = (sh.views || 0) + 1;
+    res.writeHead(200, PAGE_HEADERS); return res.end(viewerHtml(sh));
+  }
+  if (req.method === 'GET' && (m = p.match(/^\/v\/([a-f0-9]+)\/image$/))) {
+    const sh = shareLive(m[1]);
+    if (!sh) return send(res, 404, { error: 'expired' });
+    return streamFile(req, res, shareImg(sh.id), sh.mime || 'image/jpeg', 'view', { 'Content-Disposition': 'inline', 'X-Robots-Tag': 'noindex' });
+  }
+  return null;
+}
+
+
 // ---------- Owner admin API (token-protected, used by the Stitcher app's Owner Dashboard) ----------
 const authFails = new Map();
 const APK_RE = /^[A-Za-z0-9._-]{1,80}\.apk$/;
@@ -424,11 +535,12 @@ async function adminRoute(req, res, p, url) {
     const list = [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(adminJobView);
     const mem = process.memoryUsage();
     return send(res, 200, {
-      version: 7, serverTime: Date.now(), counts: c, totalStitched, avgJobSec: avgStitchSec(),
+      version: 8, serverTime: Date.now(), counts: c, totalStitched, avgJobSec: avgStitchSec(),
       storage: S3_ENABLED ? 's3' : 'local', uptimeSec: Math.round(process.uptime()),
       config: getConfig(), disk: { jobsBytes: d.jobsBytes, apkBytes: d.apkBytes },
       memory: { rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576) },
       jobs: list, apks: listApks(), updates: { raw: readRawUpdates() },
+      shares: { live: [...shares.values()].filter((x) => x.state === 'live').length, bytes: [...shares.values()].reduce((a, x) => a + (x.bytes || 0), 0) },
     });
   }
   if (sub === 'config') {
@@ -461,7 +573,8 @@ async function adminRoute(req, res, p, url) {
         : false;
       if (hit) { dropJob(j); n++; }
     }
-    if (!['all', 'failed', 'done', 'uploading', 'queued', 'stuck'].includes(scope)) return send(res, 400, { error: 'bad scope' });
+    if (scope === 'shares' || scope === 'all') for (const sh of [...shares.values()]) { dropShare(sh); n++; }
+    if (!['shares', 'all', 'failed', 'done', 'uploading', 'queued', 'stuck'].includes(scope)) return send(res, 400, { error: 'bad scope' });
     return send(res, 200, { ok: true, removed: n });
   }
   if (req.method === 'GET' && sub === 'apks') return send(res, 200, { apks: listApks() });
@@ -530,13 +643,17 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (p === '/' || p === '/index.html'))
       return send(res, 200, fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8'));
     if (req.method === 'GET' && p === '/health')
-      return send(res, 200, { ok: true, version: 4, needsKey: !!SENDER_KEY, storage: S3_ENABLED ? 's3' : 'local', avgJobSec: avgStitchSec() });
+      return send(res, 200, { ok: true, version: 8, needsKey: !!SENDER_KEY, storage: S3_ENABLED ? 's3' : 'local', avgJobSec: avgStitchSec() });
 
     let m;
     if (req.method === 'GET' && p === '/api/update') return send(res, 200, updateInfo(req));
     if (req.method === 'GET' && (m = p.match(/^\/apk\/([A-Za-z0-9._-]+\.apk)$/))) {
       const f = findApk(m[1]);
       return f ? streamFile(req, res, f, 'application/vnd.android.package-archive', m[1]) : send(res, 404, { error: 'not found' });
+    }
+    if (p === '/v' || p.startsWith('/v/') || p === '/api/shares' || p.startsWith('/api/shares/')) {
+      const r = await shareRoute(req, res, p, url);
+      if (r !== null) return r;
     }
     // ---------- sender side ----------
     if (req.method === 'POST' && p === '/api/jobs') {
@@ -766,6 +883,7 @@ setInterval(() => {
     if (j.downloadedAt && now - j.downloadedAt > KEEP_AFTER_DOWNLOAD_MIN * 60000) { jobs.delete(j.id); s3CleanupJob(j); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); continue; }
     if (age > TTL_HOURS * 3600000) { jobs.delete(j.id); s3CleanupJob(j); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); }
   }
+  sweepShares(now);
   for (const [ip, arr] of hits) if (!arr.some((t) => now - t < 60000)) hits.delete(ip);
   for (const [ip, arr] of authFails) if (!arr.some((t) => now - t < 60000)) authFails.delete(ip);
 }, 30000).unref();
@@ -773,5 +891,6 @@ setInterval(() => {
 loadStats();
 loadConfig();
 loadJobs();
-if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v7 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
+loadShares();
+if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v8 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
 module.exports = server;

@@ -130,7 +130,7 @@ const server = require('./server');
   const A = (sub, init = {}) => fetch(base + '/api/stitcher/admin/' + sub, { ...init, headers: { ...W, ...(init.headers || {}) } });
   assert.equal((await fetch(base + '/api/stitcher/admin/overview')).status, 401);
   let ov = await j(await A('overview'));
-  assert.equal(ov.version, 7); assert.ok(Array.isArray(ov.jobs)); assert.ok(!JSON.stringify(ov).includes('"secret"'), 'no job secrets leak');
+  assert.equal(ov.version, 8); assert.ok(Array.isArray(ov.jobs)); assert.ok(!JSON.stringify(ov).includes('"secret"'), 'no job secrets leak');
   assert.equal(ov.config.acceptJobs, true);
 
   // pause intake
@@ -176,6 +176,43 @@ const server = require('./server');
   assert.equal((await A('apk/Orbit360-Stitcher-9.apk', { method: 'DELETE' })).status, 200);
   assert.equal((await fetch(base + '/apk/Orbit360-Stitcher-9.apk')).status, 404);
   console.log('v7 admin checks passed');
+
+
+  // ---- v8: timed 360 share links
+  const JPG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200, 7)]);
+  const SJ = { ...S, 'Content-Type': 'application/json' };
+  assert.equal((await fetch(base + '/api/shares', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"ttlMin":5}' })).status, 401);
+  assert.equal((await fetch(base + '/api/shares', { method: 'POST', headers: SJ, body: '{"ttlMin":7}' })).status, 400, 'only the fixed lifetimes');
+  assert.equal((await fetch(base + '/api/shares', { method: 'POST', headers: SJ, body: '{"ttlMin":2880}' })).status, 400, 'never more than 24 h');
+  for (const m of [5, 10, 30, 60, 180, 360, 480, 720, 1440]) {
+    const c = await fetch(base + '/api/shares', { method: 'POST', headers: SJ, body: JSON.stringify({ ttlMin: m }) });
+    assert.equal(c.status, 201, 'ttl ' + m);
+    const cj = await c.json(); await fetch(base + '/api/shares/' + cj.id, { method: 'DELETE', headers: { 'x-share-secret': cj.secret } });
+  }
+  const sh = await j(await fetch(base + '/api/shares', { method: 'POST', headers: SJ, body: JSON.stringify({ ttlMin: 5, title: 'Living <b>room' }) }));
+  assert.ok(sh.url.endsWith('/v/' + sh.id) && sh.id.length === 24);
+  assert.equal((await fetch(base + '/v/' + sh.id)).status, 404, 'link is dead until the picture is uploaded');
+  const SH = { 'x-share-secret': sh.secret };
+  assert.equal((await fetch(base + '/api/shares/' + sh.id + '/image', { method: 'PUT', headers: { 'x-share-secret': 'bad' }, body: JPG })).status, 404);
+  const bad = await j(await fetch(base + '/api/shares', { method: 'POST', headers: SJ, body: '{"ttlMin":5}' }));
+  assert.equal((await fetch(base + '/api/shares/' + bad.id + '/image', { method: 'PUT', headers: { 'x-share-secret': bad.secret }, body: Buffer.from('<html>not a picture</html>') })).status, 415);
+  assert.equal((await fetch(base + '/v/' + bad.id)).status, 404, 'rejected upload leaves nothing behind');
+  const upS = await fetch(base + '/api/shares/' + sh.id + '/image', { method: 'PUT', headers: SH, body: JPG }); assert.equal(upS.status, 200);
+  const upj = await upS.json(); assert.equal(upj.state, 'live'); assert.ok(Math.abs(upj.secondsLeft - 300) <= 3, 'clock starts after upload: ' + upj.secondsLeft);
+  const page = await fetch(base + '/v/' + sh.id); assert.equal(page.status, 200);
+  assert.ok((page.headers.get('content-security-policy') || '').includes("default-src 'none'")); assert.ok((page.headers.get('x-robots-tag') || '').includes('noindex'));
+  const html = await page.text(); assert.ok(html.includes('"expiresAt":') && !html.includes('/*__CFG__*/null') && !html.includes('<b>room'), 'config injected, title sanitised');
+  const img = await fetch(base + '/v/' + sh.id + '/image'); assert.equal(img.status, 200); assert.equal(img.headers.get('content-type'), 'image/jpeg');
+  assert.ok((img.headers.get('content-disposition') || '').startsWith('inline')); assert.equal((await img.arrayBuffer()).byteLength, JPG.length);
+  const rg = await fetch(base + '/v/' + sh.id + '/image', { headers: { Range: 'bytes=0-3' } }); assert.equal(rg.status, 206);
+  assert.equal((await fetch(base + '/api/shares/' + sh.id + '/image', { method: 'PUT', headers: SH, body: JPG })).status, 409, 'cannot swap the picture');
+  assert.equal((await j(await fetch(base + '/api/shares/' + sh.id, { headers: SH }))).views, 1);
+  assert.equal((await fetch(base + '/api/shares/' + sh.id)).status, 404, 'status needs the secret');
+  assert.equal((await fetch(base + '/api/shares/' + sh.id, { method: 'DELETE', headers: SH })).status, 200);       // sender stops sharing
+  assert.equal((await fetch(base + '/v/' + sh.id)).status, 404); assert.equal((await fetch(base + '/v/' + sh.id + '/image')).status, 404);
+  assert.ok(!require('fs').existsSync(process.env.DATA_DIR + '/shares/' + sh.id), 'picture is gone from disk');
+  assert.equal((await fetch(base + '/v/ffffffffffff')).status, 404);
+  console.log('v8 share-link checks passed');
 
   // bad-token brute force gets throttled
   let last = 0; for (let i = 0; i < 20; i++) last = (await fetch(base + '/api/stitcher/stats', { headers: { Authorization: 'Bearer nope' } })).status;
