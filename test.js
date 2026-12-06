@@ -107,6 +107,28 @@ const server = require('./server');
   assert.equal((await fetch(base + '/api/jobs/' + job.id + '/ack', { method: 'POST', headers: { 'x-job-secret': 'bad' } })).status, 404);
   console.log('v4 checks passed');
 
+  // ---- v10: CROP_ERASE jumps the queue; ?only= filters ----
+  const mk = async (opts) => {
+    const jb = await j(await fetch(base + '/api/jobs', { method: 'POST', headers: { ...S, 'Content-Type': 'application/json' }, body: JSON.stringify({ options: opts }) }));
+    const HH = { 'x-job-secret': jb.secret };
+    await fetch(base + '/api/jobs/' + jb.id + '/files/000_a.jpg', { method: 'PUT', headers: HH, body: 'x' });
+    await fetch(base + '/api/jobs/' + jb.id + '/submit', { method: 'POST', headers: HH });
+    return jb;
+  };
+  const longJob = await mk({ type: 'STITCH' });
+  await new Promise((r) => setTimeout(r, 30));
+  const cropJob = await mk({ type: 'CROP_ERASE' });
+  assert.equal((await fetch(base + '/api/stitcher/next?only=CROP_ERASE', { headers: W })).status, 200);   // takes the crop job (the stitch is not eligible)
+  assert.equal((await fetch(base + '/api/stitcher/next?only=CROP_ERASE', { headers: W })).status, 204);   // nothing else matches
+  const rest = await j(await fetch(base + '/api/stitcher/next', { headers: W }));
+  assert.equal(rest.id, longJob.id);
+  const crop2 = await mk({ type: 'CROP_ERASE' }); const long2 = await mk({ type: 'STITCH' });
+  const first = await j(await fetch(base + '/api/stitcher/next', { headers: W }));
+  assert.equal(first.id, crop2.id, 'crop job must be served before an older-or-newer stitch');
+  const second = await j(await fetch(base + '/api/stitcher/next', { headers: W }));
+  assert.equal(second.id, long2.id);
+  console.log('v10 priority checks passed');
+
   // ---- v6: app update endpoint + APK hosting ----
   const fsx = require('fs');
   fsx.mkdirSync(process.env.DATA_DIR + '/apk', { recursive: true });

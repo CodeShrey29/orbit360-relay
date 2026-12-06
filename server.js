@@ -1,5 +1,6 @@
 'use strict';
-// Orbit360 Relay v8 - zero dependencies (Node 18+).
+// Orbit360 Relay v10 - zero dependencies (Node 18+).
+// v10: CROP_ERASE jobs (a ~200 KB crop + mask instead of a whole panorama) jump the queue; workers can poll with ?only=CROP_ERASE.
 // v8: timed 360 share links (/v/<id>): a browser viewer, auto-deleted after 5 min .. 24 h, revocable by the sender.
 // v7: owner admin API (/api/stitcher/admin/*) for the Stitcher dashboard: live overview, job control, runtime settings, APK publishing.
 // Features:
@@ -815,7 +816,12 @@ const server = http.createServer(async (req, res) => {
         const until = Date.now() + waitMs;
         let gone = false; req.on('close', () => { gone = true; });
         for (;;) {
-          const q = [...jobs.values()].filter((j) => j.state === 'queued').sort((a, b) => a.submittedAt - b.submittedAt);
+          // v10: tiny interactive jobs (CROP_ERASE: a person is waiting with the editor open) jump ahead of long stitches.
+          // A worker may ask for only those with ?only=CROP_ERASE (a PC/GPU worker does), the phone Stitcher asks for everything.
+          const only = String(url.searchParams.get('only') || '').toUpperCase().replace(/[^A-Z_,]/g, '').split(',').filter(Boolean);
+          const isCrop = (j) => String((j.options && j.options.type) || '').toUpperCase() === 'CROP_ERASE';
+          const q = [...jobs.values()].filter((j) => j.state === 'queued' && (!only.length || (only.includes('CROP_ERASE') && isCrop(j))))
+            .sort((a, b) => (isCrop(b) - isCrop(a)) || (a.submittedAt - b.submittedAt));
           if (q.length) {
             const j = q[0]; j.state = 'processing'; j.startedAt = Date.now(); j.lastBeat = Date.now(); j.progress = 0; save(j);
             const payload = { id: j.id, files: j.files, options: j.options, label: j.label, storage: j.storage || 'local' };
