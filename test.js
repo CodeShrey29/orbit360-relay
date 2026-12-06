@@ -152,7 +152,7 @@ const server = require('./server');
   const A = (sub, init = {}) => fetch(base + '/api/stitcher/admin/' + sub, { ...init, headers: { ...W, ...(init.headers || {}) } });
   assert.equal((await fetch(base + '/api/stitcher/admin/overview')).status, 401);
   let ov = await j(await A('overview'));
-  assert.equal(ov.version, 9); assert.ok(ov.dataStore && 'persistent' in ov.dataStore); assert.ok(Array.isArray(ov.jobs)); assert.ok(!JSON.stringify(ov).includes('"secret"'), 'no job secrets leak');
+  assert.equal(ov.version, 11); assert.ok(ov.dataStore && 'persistent' in ov.dataStore); assert.ok(Array.isArray(ov.jobs)); assert.ok(!JSON.stringify(ov).includes('"secret"'), 'no job secrets leak');
   assert.equal(ov.config.acceptJobs, true);
 
   // pause intake
@@ -235,6 +235,46 @@ const server = require('./server');
   assert.ok(!require('fs').existsSync(process.env.DATA_DIR + '/shares/' + sh.id), 'picture is gone from disk');
   assert.equal((await fetch(base + '/v/ffffffffffff')).status, 404);
   console.log('v8 share-link checks passed');
+
+  // ---- v11: several workers share the queue (a laptop and two phones) ----
+  {
+    const JH = { ...S, 'Content-Type': 'application/json' };
+    const mk = async (type, files) => {
+      const jb = await j(await fetch(base + '/api/jobs', { method: 'POST', headers: JH, body: JSON.stringify({ label: 'w', options: { type } }) }));
+      for (const n of files) await fetch(base + '/api/jobs/' + jb.id + '/files/' + n, { method: 'PUT', headers: { 'x-job-secret': jb.secret }, body: Buffer.from('x') });
+      await fetch(base + '/api/jobs/' + jb.id + '/submit', { method: 'POST', headers: { 'x-job-secret': jb.secret } });
+      return jb;
+    };
+    const crops = []; for (let i = 0; i < 3; i++) crops.push(await mk('CROP_ERASE', ['000_crop.jpg', '001_mask.png']));
+    const enh = await mk('ENHANCE', ['000_a.jpg']);
+    const nx = (qs) => fetch(base + '/api/stitcher/next?' + qs, { headers: W });
+    // a phone that only does crops, a laptop that does everything, a second phone that only does crops
+    const a = await j(await nx('worker=phoneA&name=Pixel%207&kind=phone&only=CROP_ERASE'));
+    const b = await j(await nx('worker=laptop1&name=My%20laptop&kind=laptop'));
+    const c = await j(await nx('worker=phoneB&name=Old%20phone&kind=phone&only=CROP_ERASE'));
+    assert.equal(new Set([a.id, b.id, c.id]).size, 3, 'three workers get three different jobs');
+    assert.ok(crops.some((x) => x.id === a.id) && crops.some((x) => x.id === b.id) && crops.some((x) => x.id === c.id), 'crops are served before the enhance');
+    assert.equal((await nx('worker=phoneA&only=CROP_ERASE')).status, 204, 'phone A is not offered the enhance');
+    assert.equal((await nx('worker=phoneA&only=STITCH')).status, 204, 'type filter works for every type');
+    const e = await j(await nx('worker=laptop1&only=ENHANCE'));
+    assert.equal(e.id, enh.id, 'the laptop asked for enhance and got it');
+    let ws = (await j(await fetch(base + '/api/stitcher/workers', { headers: W }))).workers;
+    assert.equal(ws.length, 3); assert.ok(ws.every((x) => x.online));
+    assert.equal(ws.find((x) => x.id === 'laptop1').current.type, 'ENHANCE');
+    assert.equal(ws.find((x) => x.id === 'phoneA').current.type, 'CROP_ERASE');
+    await fetch(base + '/api/stitcher/jobs/' + a.id + '/result', { method: 'PUT', headers: W, body: Buffer.from('R') });
+    ws = (await j(await fetch(base + '/api/stitcher/workers', { headers: W }))).workers;
+    assert.equal(ws.find((x) => x.id === 'phoneA').current, null); assert.equal(ws.find((x) => x.id === 'phoneA').jobsDone, 1);
+    await fetch(base + '/api/stitcher/jobs/' + c.id + '/fail', { method: 'POST', headers: W, body: '{"error":"x"}' });
+    ws = (await j(await fetch(base + '/api/stitcher/workers', { headers: W }))).workers;
+    assert.equal(ws.find((x) => x.id === 'phoneB').current, null); assert.equal(ws.find((x) => x.id === 'phoneB').jobsDone, 0);
+    assert.equal((await fetch(base + '/api/stitcher/workers')).status, 401, 'worker list needs the token');
+    const ov = await j(await fetch(base + '/api/stitcher/admin/overview', { headers: W })); assert.equal(ov.workers.length, 3); assert.equal(ov.version, 11);
+    await nx('worker=%3Cscript%3Ex&name=%3Cb%3Ehi%3C%2Fb%3E'); // nothing queued, but must not crash or store markup
+    ws = (await j(await fetch(base + '/api/stitcher/workers', { headers: W }))).workers;
+    assert.ok(ws.every((x) => !/[<>]/.test(x.id + x.name)), 'worker labels are sanitised');
+    console.log('v11 worker checks passed');
+  }
 
   // bad-token brute force gets throttled
   let last = 0; for (let i = 0; i < 20; i++) last = (await fetch(base + '/api/stitcher/stats', { headers: { Authorization: 'Bearer nope' } })).status;

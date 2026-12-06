@@ -1,6 +1,6 @@
 'use strict';
 // Orbit360 Relay v10 - zero dependencies (Node 18+).
-// v10: CROP_ERASE jobs (a ~200 KB crop + mask instead of a whole panorama) jump the queue; workers can poll with ?only=CROP_ERASE.
+// v11: worker registry + ?only= for every job type, so laptops / second phones share the work. v10: CROP_ERASE jobs (a ~200 KB crop + mask instead of a whole panorama) jump the queue; workers can poll with ?only=CROP_ERASE.
 // v8: timed 360 share links (/v/<id>): a browser viewer, auto-deleted after 5 min .. 24 h, revocable by the sender.
 // v7: owner admin API (/api/stitcher/admin/*) for the Stitcher dashboard: live overview, job control, runtime settings, APK publishing.
 // Features:
@@ -544,6 +544,39 @@ function adminJobView(j) {
     storage: j.storage || 'local',
   };
 }
+// ---------- v11: workers ----------
+// Any device that can reach the relay may be a worker: a Stitcher phone, a second phone, a laptop/PC (Orbit360 Worker). Each one long-polls
+// /api/stitcher/next with ?worker=<id>&name=<label>&kind=phone|laptop|gpu&only=<types>. The relay hands every job to exactly one of them
+// (claiming is atomic), so N workers = N jobs at the same time: 8 flaws of a Fix all are filled by 8 workers in parallel, a laptop can take
+// the big stitches while the phones take the small crop fills, and so on. Nothing is stored about a worker except this in-memory table.
+const JOB_TYPES = ['STITCH', 'ENHANCE', 'REPAIR', 'CROP_ERASE'];
+const jobTypeOf = (j) => { const t = String((j.options && j.options.type) || 'STITCH').toUpperCase(); return JOB_TYPES.includes(t) ? t : 'STITCH'; };
+const workers = new Map();
+const cleanLabel = (v, n) => String(v || '').replace(/[^\p{L}\p{N} ._-]/gu, '').trim().slice(0, n);
+function touchWorker(url) {
+  const id = cleanLabel(url.searchParams.get('worker'), 40).replace(/ /g, '');
+  if (!id) return null;
+  const kind = ['phone', 'laptop', 'gpu'].includes(url.searchParams.get('kind')) ? url.searchParams.get('kind') : 'other';
+  const caps = String(url.searchParams.get('only') || '').toUpperCase().split(',').filter((t) => JOB_TYPES.includes(t));
+  let w = workers.get(id);
+  if (!w) { w = { id, name: id, kind, caps: [], firstSeen: Date.now(), jobsDone: 0, current: null, busyMs: 0 }; workers.set(id, w); }
+  w.name = cleanLabel(url.searchParams.get('name'), 40) || w.name; w.kind = kind; w.caps = caps.length ? caps : JOB_TYPES.slice(); w.lastSeen = Date.now();
+  return w;
+}
+function workerFinished(j, ok) {
+  const w = j.workerId && workers.get(j.workerId); if (!w) return;
+  if (w.current && w.current.id === j.id) { w.busyMs += Date.now() - w.current.since; w.current = null; if (ok) w.jobsDone++; }
+}
+function workerList() {
+  const now = Date.now();
+  for (const [id, w] of workers) if (now - w.lastSeen > 30 * 60000) workers.delete(id);
+  return [...workers.values()].map((w) => {
+    const cj = w.current && jobs.get(w.current.id);
+    return { id: w.id, name: w.name, kind: w.kind, caps: w.caps, online: now - w.lastSeen < 45000, lastSeenSec: Math.round((now - w.lastSeen) / 1000),
+             jobsDone: w.jobsDone, current: cj ? { id: cj.id, type: jobTypeOf(cj), progress: cj.progress || 0 } : null };
+  }).sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name));
+}
+
 async function adminRoute(req, res, p, url) {
   const sub = p.slice('/api/stitcher/admin/'.length);
   let m;
@@ -554,7 +587,7 @@ async function adminRoute(req, res, p, url) {
     const list = [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(adminJobView);
     const mem = process.memoryUsage();
     return send(res, 200, {
-      version: 9, serverTime: Date.now(), counts: c, totalStitched, avgJobSec: avgStitchSec(),
+      version: 11, serverTime: Date.now(), counts: c, workers: workerList(), totalStitched, avgJobSec: avgStitchSec(),
       storage: S3_ENABLED ? 's3' : 'local', uptimeSec: Math.round(process.uptime()),
       config: getConfig(), disk: { jobsBytes: d.jobsBytes, apkBytes: d.apkBytes },
       memory: { rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576) },
@@ -818,12 +851,16 @@ const server = http.createServer(async (req, res) => {
         for (;;) {
           // v10: tiny interactive jobs (CROP_ERASE: a person is waiting with the editor open) jump ahead of long stitches.
           // A worker may ask for only those with ?only=CROP_ERASE (a PC/GPU worker does), the phone Stitcher asks for everything.
-          const only = String(url.searchParams.get('only') || '').toUpperCase().replace(/[^A-Z_,]/g, '').split(',').filter(Boolean);
-          const isCrop = (j) => String((j.options && j.options.type) || '').toUpperCase() === 'CROP_ERASE';
-          const q = [...jobs.values()].filter((j) => j.state === 'queued' && (!only.length || (only.includes('CROP_ERASE') && isCrop(j))))
+          // v11: ?only= takes any of STITCH, ENHANCE, REPAIR, CROP_ERASE (comma separated), so a laptop can say "everything" and a weak phone
+          // "only crops". ?worker=&name=&kind= put the device on the workers list (GET /api/stitcher/workers).
+          const only = String(url.searchParams.get('only') || '').toUpperCase().replace(/[^A-Z_,]/g, '').split(',').filter((t) => JOB_TYPES.includes(t));
+          const isCrop = (j) => jobTypeOf(j) === 'CROP_ERASE';
+          const me = touchWorker(url);
+          const q = [...jobs.values()].filter((j) => j.state === 'queued' && (!only.length || only.includes(jobTypeOf(j))))
             .sort((a, b) => (isCrop(b) - isCrop(a)) || (a.submittedAt - b.submittedAt));
           if (q.length) {
-            const j = q[0]; j.state = 'processing'; j.startedAt = Date.now(); j.lastBeat = Date.now(); j.progress = 0; save(j);
+            const j = q[0]; j.state = 'processing'; j.startedAt = Date.now(); j.lastBeat = Date.now(); j.progress = 0; j.workerId = me ? me.id : null; save(j);
+            if (me) me.current = { id: j.id, since: Date.now() };
             const payload = { id: j.id, files: j.files, options: j.options, label: j.label, storage: j.storage || 'local' };
             if (j.storage === 's3' && S3_ENABLED) {
               const downloadUrls = {};
@@ -837,10 +874,11 @@ const server = http.createServer(async (req, res) => {
           await new Promise((r) => setTimeout(r, 400));
         }
       }
+      if (req.method === 'GET' && p === '/api/stitcher/workers') return send(res, 200, { workers: workerList() });
       if (req.method === 'GET' && p === '/api/stitcher/stats') {
         const c = { queued: 0, processing: 0, done: 0, failed: 0, uploading: 0 };
         for (const j of jobs.values()) c[j.state] = (c[j.state] || 0) + 1;
-        return send(res, 200, { ...c, totalStitched, avgJobSec: avgStitchSec(), storage: S3_ENABLED ? 's3' : 'local', uptimeSec: Math.round(process.uptime()) });
+        return send(res, 200, { ...c, workersOnline: workerList().filter((w) => w.online).length, totalStitched, avgJobSec: avgStitchSec(), storage: S3_ENABLED ? 's3' : 'local', uptimeSec: Math.round(process.uptime()) });
       }
       if ((m = p.match(/^\/api\/stitcher\/jobs\/([a-f0-9]+)\/files\/([^/]+)$/)) && req.method === 'GET') {
         const j = jobs.get(m[1]); const name = decodeURIComponent(m[2]);
@@ -859,7 +897,7 @@ const server = http.createServer(async (req, res) => {
         const b = await readJson(req).catch(() => ({}));
         if (/^[a-f0-9]{64}$/i.test(String(b.sha256 || ''))) j.resultSha256 = String(b.sha256).toLowerCase();
         if (Number(b.bytes) > 0) j.resultBytes = Number(b.bytes);
-        j.state = 'done'; j.progress = 100; j.doneAt = Date.now(); totalStitched++;
+        j.state = 'done'; j.progress = 100; j.doneAt = Date.now(); totalStitched++; workerFinished(j, true);
         recordDuration(Number(b.elapsedMs) || (j.startedAt ? j.doneAt - j.startedAt : 0));
         save(j); saveStats();
         if (j.storage === 's3' && S3_ENABLED) {
@@ -878,7 +916,7 @@ const server = http.createServer(async (req, res) => {
           throw e;
         }
         j.resultBytes = info.bytes; j.resultSha256 = info.sha256;
-        j.state = 'done'; j.progress = 100; j.doneAt = Date.now(); totalStitched++;
+        j.state = 'done'; j.progress = 100; j.doneAt = Date.now(); totalStitched++; workerFinished(j, true);
         if (j.startedAt) recordDuration(j.doneAt - j.startedAt);
         save(j); saveStats();
         fs.rm(path.join(dir(j.id), 'in'), { recursive: true, force: true }, () => {});
@@ -887,7 +925,7 @@ const server = http.createServer(async (req, res) => {
       if ((m = p.match(/^\/api\/stitcher\/jobs\/([a-f0-9]+)\/fail$/)) && req.method === 'POST') {
         const j = jobs.get(m[1]); if (!j) return send(res, 404, { error: 'no such job' });
         const b = await readJson(req);
-        j.state = 'failed'; j.error = String(b.error || 'stitch failed').slice(0, 300); save(j);
+        j.state = 'failed'; j.error = String(b.error || 'stitch failed').slice(0, 300); workerFinished(j, false); save(j);
         return send(res, 200, { ok: true });
       }
     }
@@ -901,7 +939,7 @@ const server = http.createServer(async (req, res) => {
 setInterval(() => {
   const now = Date.now();
   for (const j of jobs.values()) {
-    if (j.state === 'processing' && now - j.lastBeat > LEASE_MIN * 60000) { j.state = 'queued'; save(j); }
+    if (j.state === 'processing' && now - j.lastBeat > LEASE_MIN * 60000) { workerFinished(j, false); j.state = 'queued'; save(j); }
     const age = now - (j.doneAt || j.createdAt);
     if (j.state === 'uploading' && now - j.createdAt > UPLOAD_STALE_MIN * 60000) { jobs.delete(j.id); s3CleanupJob(j); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); continue; }
     if (j.downloadedAt && now - j.downloadedAt > KEEP_AFTER_DOWNLOAD_MIN * 60000) { jobs.delete(j.id); s3CleanupJob(j); fs.rm(dir(j.id), { recursive: true, force: true }, () => {}); continue; }
@@ -918,5 +956,5 @@ loadJobs();
 loadShares();
 server.requestTimeout = 30 * 60 * 1000;   // v9: default is 300 s, which cut off slow mobile uploads of big APKs
 server.headersTimeout = 65 * 1000;
-if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v9 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
+if (require.main === module) server.listen(PORT, () => console.log(`Orbit360 Relay v11 on :${PORT} (${S3_ENABLED ? 'S3/R2/B2' : 'local'} storage)`));
 module.exports = server;
