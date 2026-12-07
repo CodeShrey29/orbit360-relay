@@ -1,18 +1,18 @@
 {
   "client": {
-    "versionCode": 33,
-    "versionName": "32.1",
+    "versionCode": 35,
+    "versionName": "33.0",
     "apkUrl": "",
     "apkFile": "",
     "sha256": "",
-    "notes": "AI now runs directly in the Stitcher app; Scan & fix finds real stitch flaws; new editing bar."
+    "notes": "No AI inside the Client: smart select and erase run on your Stitcher through the relay. Scan & fix reads real stitch flaws."
   },
   "stitcher": {
-    "versionCode": 19,
-    "versionName": "3.7",
+    "versionCode": 20,
+    "versionName": "3.8",
     "apkUrl": "",
     "apkFile": "",
     "sha256": "",
-    "notes": "Direct AI for the Client, flaw map stored in each panorama."
+    "notes": "Answers smart-select and erase through the relay; flaw map stored in every panorama."
   }
 }

@@ -1,5 +1,6 @@
 'use strict';
 // Orbit360 Relay v10 - zero dependencies (Node 18+).
+// v12: SAM_SELECT job type (the Client has no AI inside any more: smart selection and erase both run on the Stitcher through the relay), interactive like CROP_ERASE.
 // v11: worker registry + ?only= for every job type, so laptops / second phones share the work. v10: CROP_ERASE jobs (a ~200 KB crop + mask instead of a whole panorama) jump the queue; workers can poll with ?only=CROP_ERASE.
 // v8: timed 360 share links (/v/<id>): a browser viewer, auto-deleted after 5 min .. 24 h, revocable by the sender.
 // v7: owner admin API (/api/stitcher/admin/*) for the Stitcher dashboard: live overview, job control, runtime settings, APK publishing.
@@ -549,7 +550,7 @@ function adminJobView(j) {
 // /api/stitcher/next with ?worker=<id>&name=<label>&kind=phone|laptop|gpu&only=<types>. The relay hands every job to exactly one of them
 // (claiming is atomic), so N workers = N jobs at the same time: 8 flaws of a Fix all are filled by 8 workers in parallel, a laptop can take
 // the big stitches while the phones take the small crop fills, and so on. Nothing is stored about a worker except this in-memory table.
-const JOB_TYPES = ['STITCH', 'ENHANCE', 'REPAIR', 'CROP_ERASE'];
+const JOB_TYPES = ['STITCH', 'ENHANCE', 'REPAIR', 'CROP_ERASE', 'SAM_SELECT'];   // v12: SAM_SELECT = smart tap/circle selection (a 1024 px picture + the prompt points in options, a mask comes back)
 const jobTypeOf = (j) => { const t = String((j.options && j.options.type) || 'STITCH').toUpperCase(); return JOB_TYPES.includes(t) ? t : 'STITCH'; };
 const workers = new Map();
 const cleanLabel = (v, n) => String(v || '').replace(/[^\p{L}\p{N} ._-]/gu, '').trim().slice(0, n);
@@ -587,7 +588,7 @@ async function adminRoute(req, res, p, url) {
     const list = [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(adminJobView);
     const mem = process.memoryUsage();
     return send(res, 200, {
-      version: 11, serverTime: Date.now(), counts: c, workers: workerList(), totalStitched, avgJobSec: avgStitchSec(),
+      version: 12, serverTime: Date.now(), counts: c, workers: workerList(), totalStitched, avgJobSec: avgStitchSec(),
       storage: S3_ENABLED ? 's3' : 'local', uptimeSec: Math.round(process.uptime()),
       config: getConfig(), disk: { jobsBytes: d.jobsBytes, apkBytes: d.apkBytes },
       memory: { rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576) },
@@ -854,7 +855,7 @@ const server = http.createServer(async (req, res) => {
           // v11: ?only= takes any of STITCH, ENHANCE, REPAIR, CROP_ERASE (comma separated), so a laptop can say "everything" and a weak phone
           // "only crops". ?worker=&name=&kind= put the device on the workers list (GET /api/stitcher/workers).
           const only = String(url.searchParams.get('only') || '').toUpperCase().replace(/[^A-Z_,]/g, '').split(',').filter((t) => JOB_TYPES.includes(t));
-          const isCrop = (j) => jobTypeOf(j) === 'CROP_ERASE';
+          const isCrop = (j) => jobTypeOf(j) === 'CROP_ERASE' || jobTypeOf(j) === 'SAM_SELECT';      // interactive: a person is waiting
           const me = touchWorker(url);
           const q = [...jobs.values()].filter((j) => j.state === 'queued' && (!only.length || only.includes(jobTypeOf(j))))
             .sort((a, b) => (isCrop(b) - isCrop(a)) || (a.submittedAt - b.submittedAt));
