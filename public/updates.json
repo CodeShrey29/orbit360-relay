@@ -1,18 +1,18 @@
 {
   "client": {
-    "versionCode": 25,
-    "versionName": "25.0",
+    "versionCode": 33,
+    "versionName": "32.1",
     "apkUrl": "",
     "apkFile": "",
     "sha256": "",
-    "notes": "Clearer update popup with download progress; update problems are now explained."
+    "notes": "AI now runs directly in the Stitcher app; Scan & fix finds real stitch flaws; new editing bar."
   },
   "stitcher": {
-    "versionCode": 16,
-    "versionName": "3.4",
+    "versionCode": 19,
+    "versionName": "3.7",
     "apkUrl": "",
     "apkFile": "",
     "sha256": "",
-    "notes": "Clearer update popup; upload APK or the GitHub ZIP from the Owner Dashboard."
+    "notes": "Direct AI for the Client, flaw map stored in each panorama."
   }
 }
