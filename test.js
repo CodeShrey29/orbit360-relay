@@ -162,7 +162,7 @@ const server = require('./server');
   const A = (sub, init = {}) => fetch(base + '/api/stitcher/admin/' + sub, { ...init, headers: { ...W, ...(init.headers || {}) } });
   assert.equal((await fetch(base + '/api/stitcher/admin/overview')).status, 401);
   let ov = await j(await A('overview'));
-  assert.equal(ov.version, 12); assert.ok(ov.dataStore && 'persistent' in ov.dataStore); assert.ok(Array.isArray(ov.jobs)); assert.ok(!JSON.stringify(ov).includes('"secret"'), 'no job secrets leak');
+  assert.equal(ov.version, 13); assert.ok(ov.dataStore && 'persistent' in ov.dataStore); assert.ok(Array.isArray(ov.jobs)); assert.ok(!JSON.stringify(ov).includes('"secret"'), 'no job secrets leak');
   assert.equal(ov.config.acceptJobs, true);
 
   // pause intake
@@ -279,7 +279,7 @@ const server = require('./server');
     ws = (await j(await fetch(base + '/api/stitcher/workers', { headers: W }))).workers;
     assert.equal(ws.find((x) => x.id === 'phoneB').current, null); assert.equal(ws.find((x) => x.id === 'phoneB').jobsDone, 0);
     assert.equal((await fetch(base + '/api/stitcher/workers')).status, 401, 'worker list needs the token');
-    const ov = await j(await fetch(base + '/api/stitcher/admin/overview', { headers: W })); assert.equal(ov.workers.length, 3); assert.equal(ov.version, 12);
+    const ov = await j(await fetch(base + '/api/stitcher/admin/overview', { headers: W })); assert.equal(ov.workers.length, 3); assert.equal(ov.version, 13);
     await nx('worker=%3Cscript%3Ex&name=%3Cb%3Ehi%3C%2Fb%3E'); // nothing queued, but must not crash or store markup
     ws = (await j(await fetch(base + '/api/stitcher/workers', { headers: W }))).workers;
     assert.ok(ws.every((x) => !/[<>]/.test(x.id + x.name)), 'worker labels are sanitised');

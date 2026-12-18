@@ -1,5 +1,6 @@
 'use strict';
 // Orbit360 Relay v10 - zero dependencies (Node 18+).
+// v13: LIVE lane (/api/live/*, /api/stitcher/live/*): real-time select + fill, one held-open request per tap, no polling, nothing on disk.
 // v12: SAM_SELECT job type (the Client has no AI inside any more: smart selection and erase both run on the Stitcher through the relay), interactive like CROP_ERASE.
 // v11: worker registry + ?only= for every job type, so laptops / second phones share the work. v10: CROP_ERASE jobs (a ~200 KB crop + mask instead of a whole panorama) jump the queue; workers can poll with ?only=CROP_ERASE.
 // v8: timed 360 share links (/v/<id>): a browser viewer, auto-deleted after 5 min .. 24 h, revocable by the sender.
@@ -588,7 +589,7 @@ async function adminRoute(req, res, p, url) {
     const list = [...jobs.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(adminJobView);
     const mem = process.memoryUsage();
     return send(res, 200, {
-      version: 12, serverTime: Date.now(), counts: c, workers: workerList(), totalStitched, avgJobSec: avgStitchSec(),
+      version: 13, serverTime: Date.now(), counts: c, workers: workerList(), totalStitched, avgJobSec: avgStitchSec(),
       storage: S3_ENABLED ? 's3' : 'local', uptimeSec: Math.round(process.uptime()),
       config: getConfig(), disk: { jobsBytes: d.jobsBytes, apkBytes: d.apkBytes },
       memory: { rssMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576) },
@@ -688,6 +689,103 @@ async function adminRoute(req, res, p, url) {
   return send(res, 404, { error: 'not found' });
 }
 
+
+// ---------- v13: LIVE lane (real-time edit calls, in memory only) ----------
+// The old way: every tap = a job (create, upload, submit, poll, download, ack: ~7 round trips, plus a 400 ms sleep inside the worker's poll).
+// The live lane: ONE request from the phone that the relay holds open, handed to the Stitcher the instant it arrives (event-driven, no polling
+// sleep) and answered by ONE reply. Pictures for smart-select are uploaded once per view (and the Stitcher starts embedding at once), so a tap
+// is only a few hundred bytes. Nothing touches the disk, nothing is stored after the answer.
+const LIVE_MAX_IN = 3 * 1024 * 1024, LIVE_MAX_OUT = 4 * 1024 * 1024, LIVE_PIC_TTL = 10 * 60000, LIVE_PER_MIN = 900;
+const live = { queue: [], waiters: [], pend: new Map(), pics: new Map(), lastSeen: 0 };
+const liveHits = new Map();
+function liveLimited(ip) {
+  const now = Date.now(); const arr = (liveHits.get(ip) || []).filter((t) => now - t < 60000); arr.push(now); liveHits.set(ip, arr);
+  return arr.length > LIVE_PER_MIN;
+}
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let n = 0; const chunks = [];
+    req.on('data', (c) => { n += c.length; if (n > limit) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+const liveKey = (k) => /^[A-Za-z0-9._|:-]{1,160}$/.test(k || '') ? k : null;
+function liveGive(item) {
+  while (live.waiters.length) { const w = live.waiters.shift(); if (w.dead) continue; clearTimeout(w.t); w.give(item); return; }
+  live.queue.push(item);
+}
+function livePurge() {
+  const now = Date.now();
+  for (const [k, v] of live.pics) if (now - v.t > LIVE_PIC_TTL) live.pics.delete(k);
+  live.queue = live.queue.filter((it) => !it.dead);
+}
+setInterval(livePurge, 30000).unref();
+function liveHdrs(extra) {
+  return { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': '*', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...extra };
+}
+// phone side
+async function liveClientRoute(req, res, p, url) {
+  if (!senderAuthed(req)) return send(res, 401, { error: 'bad sender key' });
+  if (liveLimited(ipOf(req))) return send(res, 429, { error: 'slow down' });
+  let m;
+  if (req.method === 'PUT' && (m = p.match(/^\/api\/live\/pic\/(.+)$/))) {
+    const key = liveKey(decodeURIComponent(m[1])); if (!key) return send(res, 400, { error: 'bad key' });
+    const buf = await readBody(req, LIVE_MAX_IN);
+    live.pics.set(key, { buf, t: Date.now() });
+    while (live.pics.size > 16) live.pics.delete(live.pics.keys().next().value);
+    if (url.searchParams.get('embed') !== '0') liveGive({ id: crypto.randomBytes(6).toString('hex'), meta: { type: 'embed', key }, body: buf, noreply: true, t: Date.now() });   // the Stitcher starts embedding NOW, before the first tap
+    return send(res, 200, { ok: true, stitcherSeenSec: live.lastSeen ? Math.round((Date.now() - live.lastSeen) / 1000) : -1 });
+  }
+  if (req.method === 'POST' && p === '/api/live/rpc') {
+    let meta; try { meta = JSON.parse(decodeURIComponent(String(req.headers['x-live-meta'] || '{}'))); } catch (_) { return send(res, 400, { error: 'bad meta' }); }
+    if (!meta || !['select', 'fill'].includes(meta.type)) return send(res, 400, { error: 'bad type' });
+    if (meta.key && !liveKey(meta.key)) return send(res, 400, { error: 'bad key' });
+    const body = await readBody(req, LIVE_MAX_IN);
+    if (!live.lastSeen || Date.now() - live.lastSeen > 70000) return send(res, 503, { error: 'the Stitcher is offline (no live lane connected)' });
+    const timeout = Math.max(2, Math.min(60, parseInt(url.searchParams.get('timeout') || '25', 10) || 25)) * 1000;
+    const item = { id: crypto.randomBytes(8).toString('hex'), meta, body, t: Date.now() };
+    return await new Promise((resolve) => {
+      let done = false;
+      const finish = (code, buf, hdr) => { if (done) return; done = true; clearTimeout(tm); live.pend.delete(item.id); item.dead = true; res.writeHead(code, liveHdrs({ 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length, ...hdr })); res.end(buf); resolve(); };
+      const tm = setTimeout(() => finish(504, Buffer.from('the Stitcher did not answer in time'), {}), timeout);
+      item.finish = finish; live.pend.set(item.id, item);
+      req.on('close', () => { if (!done) { done = true; clearTimeout(tm); live.pend.delete(item.id); item.dead = true; resolve(); } });   // phone gave up: drop the work
+      liveGive(item);
+    });
+  }
+  return send(res, 404, { error: 'not found' });
+}
+// Stitcher side
+async function liveWorkerRoute(req, res, p, url) {
+  let m;
+  if (req.method === 'GET' && p === '/api/stitcher/live/next') {
+    touchWorker(url); live.lastSeen = Date.now();
+    const waitMs = Math.max(0, Math.min(30, parseInt(url.searchParams.get('wait') || '0', 10) || 0)) * 1000;
+    const out = (it) => { res.writeHead(200, liveHdrs({ 'Content-Type': 'application/octet-stream', 'Content-Length': it.body.length, 'x-live-id': it.id, 'x-live-meta': encodeURIComponent(JSON.stringify(it.meta)), 'x-live-noreply': it.noreply ? '1' : '0' })); res.end(it.body); };
+    while (live.queue.length) { const it = live.queue.shift(); if (!it.dead) { return out(it); } }
+    if (!waitMs) return send(res, 204, '');
+    return await new Promise((resolve) => {
+      const w = { dead: false, give: (it) => { w.dead = true; out(it); resolve(); } };
+      w.t = setTimeout(() => { w.dead = true; live.lastSeen = Date.now(); res.writeHead(204, liveHdrs({})); res.end(); resolve(); }, waitMs);
+      req.on('close', () => { w.dead = true; clearTimeout(w.t); resolve(); });
+      live.waiters.push(w);
+    });
+  }
+  if (req.method === 'GET' && (m = p.match(/^\/api\/stitcher\/live\/pic\/(.+)$/))) {
+    const e = live.pics.get(decodeURIComponent(m[1])); if (!e) return send(res, 404, { error: 'picture expired' });
+    res.writeHead(200, liveHdrs({ 'Content-Type': 'application/octet-stream', 'Content-Length': e.buf.length })); return res.end(e.buf);
+  }
+  if (req.method === 'POST' && (m = p.match(/^\/api\/stitcher\/live\/([a-f0-9]+)\/reply$/))) {
+    const it = live.pend.get(m[1]); const buf = await readBody(req, LIVE_MAX_OUT);
+    if (!it) return send(res, 404, { error: 'caller gone' });
+    const ok = req.headers['x-live-ok'] === '1';
+    it.finish(ok ? 200 : 502, buf, { 'x-live-ms': String(req.headers['x-live-ms'] || '') });
+    return send(res, 200, { ok: true });
+  }
+  return send(res, 404, { error: 'not found' });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
@@ -708,6 +806,7 @@ const server = http.createServer(async (req, res) => {
       const r = await shareRoute(req, res, p, url);
       if (r !== null) return r;
     }
+    if (p.startsWith('/api/live/')) return await liveClientRoute(req, res, p, url);   // v13
     // ---------- sender side ----------
     if (req.method === 'POST' && p === '/api/jobs') {
       if (!senderAuthed(req)) return send(res, 401, { error: 'bad sender key' });
@@ -845,6 +944,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, arr.length > 15 ? 429 : 401, { error: arr.length > 15 ? 'too many bad tokens, wait a minute' : 'bad stitcher token' });
       }
       if (p.startsWith('/api/stitcher/admin/')) return await adminRoute(req, res, p, url);
+      if (p.startsWith('/api/stitcher/live/')) return await liveWorkerRoute(req, res, p, url);   // v13
       if (req.method === 'GET' && p === '/api/stitcher/next') {
         const waitMs = Math.max(0, Math.min(30, parseInt(url.searchParams.get('wait') || '0', 10) || 0)) * 1000;
         const until = Date.now() + waitMs;
